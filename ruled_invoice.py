@@ -4,6 +4,7 @@ import ctypes.util
 import re
 from contextlib import ExitStack
 from decimal import Decimal
+from functools import lru_cache
 from itertools import product
 from time import monotonic
 
@@ -209,6 +210,29 @@ def reconcile_row(row, readings):
 UNIT_CODES = {'796':'шт','166':'кг','163':'г','112':'л','111':'мл','868':'бут','778':'уп'}
 
 
+BOTTLE_PACK = re.compile(
+    r'(?<!\w)(?:бут(?:ылка)?)[.]?\s*(\d+[,.]\d{1,3})\s*[лlпn]?\s*[*×°xх]\s*(\d{1,3})(?!\d)',
+    re.I,
+)
+
+
+def bottle_pack(text):
+    match = BOTTLE_PACK.search(text)
+    if not match:
+        return None
+    volume = Decimal(match[1].replace(',', '.'))
+    pieces = int(match[2])
+    return (volume, pieces) if 0 < volume <= 30 and 0 < pieces <= 1000 else None
+
+
+def normalize_bottle_pack(text):
+    pack = bottle_pack(text)
+    if pack is None:
+        return text
+    volume, pieces = pack
+    return BOTTLE_PACK.sub(f'БУТ {format(volume, "f").replace(".", ",")} л*{pieces}', text, count=1)
+
+
 def printed_table(image, reader, deadline, transport=False, previous_rows=()):
     if not .4 <= image.width/image.height <= 3 or min(image.size)<300:
         return None
@@ -244,8 +268,11 @@ def printed_table(image, reader, deadline, transport=False, previous_rows=()):
                    ((-2,'2'),(-1,'2'),(7,'10'),(8,'10'),(9,'11')) if 0<=j+k<len(labels)), j)
                   for s,j in scores]
         score, q = max(scores)
+        header_edges = tuple(edges)
+
+        @lru_cache(maxsize=None)
         def heading(j):
-            return reader.read(crop(edges[j],lines[index-1],edges[j+1],y),single=False).lower()
+            return reader.read(crop(header_edges[j],lines[index-1],header_edges[j+1],y),single=False).lower()
         if transport:
             # The 1-T form can subdivide column 9 into several subcolumns.
             # Locate price and amount from their captions independently.
@@ -320,11 +347,20 @@ def printed_table(image, reader, deadline, transport=False, previous_rows=()):
                 exact = sum((Decimal(r['gross']) for r in seen if r.get('gross')),Decimal(0))
                 matches = result and all(r.get('gross') for r in seen) and exact in amounts
                 if re.search('всего|итого|оплат',label,re.I) or (matches and (not item or not read_field('pos'))):
-                    total=format(exact,'f') if matches else best_value(amounts)
+                    if not matches:
+                        j = selected['gross']
+                        # A merged total cell can end before the vertical rule
+                        # followed by the item rows. Read several right margins.
+                        for inset in (3, 6):
+                            cell = crop(next_edges[j],top,next_edges[j+1]-inset,bottom)
+                            amounts.update(numeric_candidates(reader,cell,2))
+                        matches = result and all(r.get('gross') for r in seen) and exact in amounts
+                    total = format(exact,'f') if matches else best_value(amounts)
                     break
                 if not item:
                     break
             row = {key:read_field(key) for key in ('pos','unit')}
+            row['pos'] = normalize_bottle_pack(row['pos'])
             readings = {key:read_field(key) for key in selected if key not in row}
             if not transport and unit_index+1<q:
                 # Only use quantities read from this row that match both the
@@ -350,10 +386,15 @@ def printed_table(image, reader, deadline, transport=False, previous_rows=()):
                     if len(verified)==1 and (re.search('уп',row['unit'],re.I)
                             or 'мест' in heading(q-1) and 'мест' in heading(q-2)):
                         compatible = verified
-                    elif re.search('количеств.{0,12}объем',heading(unit_index+1),re.I):
-                        # A column explicitly labelled quantity (volume) comes
-                        # before the columns for items per case and case count.
-                        compatible = {v:w for v,w in by_column[0].items() if v in compatible} or compatible
+                    elif re.search(r'кол\S{2,10}\s*\(\s*об[ъь][её]м\s*\)', heading(unit_index+1), re.I):
+                        # The first cell explicitly reports the invoiced quantity.
+                        # Its reading can also be confirmed by the two case cells.
+                        quantity, per_case, cases = by_column
+                        confirmed = {v:w for v,w in quantity.items() if v>0 and (
+                            v in compatible or any(n>0 and c>0 and n*c==v
+                                                   for n,c in product(per_case,cases)))}
+                        unanimous = {v:w for v,w in quantity.items() if v>0 and w>=3}
+                        compatible = confirmed or (unanimous if len(quantity)==1 else {})
                 readings['qty'] = compatible if len(compatible)==1 else {}
             reconcile_row(row,readings)
             if not transport:

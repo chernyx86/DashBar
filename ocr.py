@@ -1419,6 +1419,26 @@ def transport_header(image,words,high_image,scratch,deadline,options):
     return result
 
 
+def explicit_issue_date(text, invoice_number, transport):
+    """Prefer a date printed beside the document number or composition label."""
+    if transport:
+        matches = re.findall(r'(?im)^\s*дата\s+составления\s+(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b',text)
+    elif invoice_number:
+        matches = re.findall(
+            r'(?im)^.*документ об отгрузке.*(?:универсальный передаточный документ|УПД).*№\s*' + re.escape(invoice_number)
+            + r'\s+от\s+(\d{1,2})\s+(' + '|'.join(MONTHS) + r')\s+(20\d{2})\b', text)
+    else:
+        matches = []
+    dates = set()
+    for day, month, year in matches:
+        month = int(month) if transport else MONTHS.index(month.lower())+1
+        try:
+            dates.add(calendar_date(int(year),month,int(day)).isoformat())
+        except ValueError:
+            continue
+    return dates.pop() if len(dates)==1 else ''
+
+
 def complete_gross_amounts(rows, total):
     """Offer a calculated amount only when independently read totals agree."""
     candidates = []
@@ -1474,7 +1494,7 @@ def recognize(name, data):
     options = tesseract_options()
     with TemporaryDirectory(prefix="bar-ocr-") as dirname, ExitStack() as resources:
         try:
-            from ruled_invoice import CellReader, printed_table, printed_header
+            from ruled_invoice import CellReader, bottle_pack, printed_header, printed_table
             cell_reader = CellReader(os.fsencode(options[1]) if options else None)
             resources.callback(cell_reader.cleanup.close)
         except (ImportError, OSError, AttributeError):
@@ -1536,6 +1556,15 @@ def recognize(name, data):
                             for key in ('qty','unit','netSum','vat'):
                                 if not current.get(key) and other.get(key):
                                     current[key]=other[key]
+                            pack = bottle_pack(other['pos'])
+                            if pack and not bottle_pack(current['pos']):
+                                # Recover only the packaging fragment from the
+                                # second read of the same row, preserving its title.
+                                current['pos'] = re.sub(
+                                    r'(?i)(?<!\w)бут(?:ылка)?[.]?\s*\d+[,.]\d+[^;,]{0,20}$',
+                                    '', current['pos']).strip()
+                                volume, pieces = pack
+                                current['pos'] += f' БУТ {format(volume,"f")} л*{pieces}'
                         page_total = page_total or retry[1]
                 except (OSError,RecognitionError):
                     pass
@@ -1571,6 +1600,13 @@ def recognize(name, data):
                         fields.update(printed)
                     except OSError:
                         pass
+                issue_date = explicit_issue_date(combined, fields.get('number'), transport)
+                if issue_date:
+                    fields['date'] = issue_date
+                if fields.get('deliveryAddress'):
+                    fields['deliveryAddress'] = re.split(
+                        r'\s+(?:р/с|к/с|бик|в банке|банке|\d{12,})\b',
+                        fields['deliveryAddress'], maxsplit=1, flags=re.I)[0].strip(' ,;')
             if len(all_rows)+len(rows)>MAX_ROWS:
                 raise RecognitionError("В документе слишком много строк для одного предпросмотра.")
             all_rows.extend(rows)
