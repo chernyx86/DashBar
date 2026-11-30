@@ -89,7 +89,7 @@ async function run() {
         const buyer = page.getByLabel("Покупатель",{exact:true});
         assert.equal(await buyer.inputValue(), "ООО Южный Бар");
         await buyer.fill("ООО Южный Бар · проверено");
-        await button(page,"Подтвердить и сохранить").click();
+        await button(page,"Сохранить в реестр").click();
         await expectText(page,"Накладная сохранена в реестре.");
         await button(page,"Закрыть").click();
         await page.locator("#invoice-results summary").first().click();

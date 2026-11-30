@@ -579,7 +579,9 @@ function applyReceiving(doc,parsed,file){
     ...(parsed.taxBasis==="gross"&&Number.isFinite(declared)&&cents(declared)===total&&!rows.some(r=>r.calculatedSum)?{totalVerified:true}:{})};
   S.data.invoices=S.data.invoices.concat(invoice);
   let automaticReceipt=false;
-  if(!invoice.manualReceipt&&S.venue.autoReceipt!==false&&!isDemo()){
+  if(parsed.confirmReceipt){
+    recordReceipt(invoice,prepareReceipt(invoice));
+  }else if(!invoice.manualReceipt&&S.venue.autoReceipt!==false&&!isDemo()){
     try{
       if(!invoice.totalVerified)
         throw new Error("Для автоматического прихода требуется сверенный итог и суммы строк с НДС.");
@@ -593,8 +595,9 @@ function applyReceiving(doc,parsed,file){
   const checks=invoiceChecks();
   refreshReceivingFindings(checks);
   res.period=date?ruDate(date):"";
-  res.summary=`В реестре сохранено ${rows.length} строк на ${exactMoney(invoice.sum)}.${automaticReceipt?" Приход автоматически отражён на складе DashBar.":""}`;
+  res.summary=`В реестре сохранено ${rows.length} строк на ${exactMoney(invoice.sum)}.${automaticReceipt?" Приход автоматически отражён на складе DashBar.":parsed.confirmReceipt?" Приход отражён на складе DashBar.":""}`;
   res.automaticReceipt=automaticReceipt;
+  res.receiptPosted=automaticReceipt||parsed.confirmReceipt===true;
 
   return res;
 }
