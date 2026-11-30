@@ -11,6 +11,7 @@ from math import cos, radians, sin
 from datetime import date as calendar_date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
+from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from time import monotonic
 
@@ -65,8 +66,9 @@ def source_pages(folder, name, data):
         raise RecognitionError(f"Распознавание принимает скан на 1–{MAX_PAGES} страниц. Разделите PDF по документам.")
     # Small phone scans often have a lot of blank margin around dense invoice
     # tables. Keep enough source pixels for header and item recognition.
-    command(["pdftoppm", "-scale-to", "3200", "-png", str(path), str(folder / "page")], timeout=24)
-    pages = sorted(folder.glob("page-*.png"))
+    command(["pdftoppm", "-scale-to", "3200", "-jpeg", "-jpegopt", "quality=95",
+             str(path), str(folder / "page")], timeout=35)
+    pages = sorted(folder.glob("page-*.jpg"))
     if len(pages) != int(match[1]):
         raise RecognitionError("Не удалось прочитать все страницы PDF.")
     return pages
@@ -1387,6 +1389,51 @@ def delivery_address(image,words):
     return unique[0] if len(unique)==1 else ''
 
 
+def wrapped_delivery_address(text):
+    """Recover a street and building in a wrapped, labelled consignee block."""
+    lines = text.splitlines()
+    label = re.compile(r'\bгрузопо[лп]учатель\b', re.I)
+    end = re.compile(
+        r'\(4\)|\b(?:к\s+плат[её]ж\w*|покупатель|грузоотправитель|'
+        r'адрес\s+покупателя|идентификатор|об\s+отгрузке)\b', re.I)
+    streets = r'(?:улица|ул\.?|yn|переулок|пер\.?|проспект|пр-т|шоссе|наб\.?|бульвар|площадь)'
+    name = r'[А-ЯЁ][А-Яа-яЁё-]{1,39}'
+    house = r'(?:дом|д\.)\s*№?\s*\d+(?:/\d+)?[А-Яа-я]?(?!\w)'
+    street_house = re.compile(
+        rf'(?<!\w)(?:{streets}\s+{name}|{name}\s+{streets})\s*,?\s*{house}', re.I)
+    building = re.compile(
+        r'(?<!\w)(стр(?:оение)?\.?|ctp\.?|корп(?:ус)?\.?)\s*(\d+[А-Яа-я]?)(?!\w)', re.I)
+    candidates = set()
+    for index, line in enumerate(lines):
+        match = label.search(line)
+        if not match:
+            continue
+        # Per-line OCR can interleave labels from the adjacent form column.
+        tail = ' '.join([line[match.end():], *lines[index+1:index+4]])
+        addresses = list(street_house.finditer(tail))
+        if len(addresses) != 1:
+            continue
+        address = addresses[0]
+        prefix = tail[:address.start()]
+        if end.search(prefix) or not re.search(r'\bи\s+его\b', prefix, re.I):
+            continue
+        after = tail[address.end():]
+        # A side-column label can occur before the building number on the
+        # next line. Only accept a building marker before the next role.
+        after = re.split(r'\(4\)|\b(?:покупатель|грузоотправитель|'
+                         r'плат[её]ж\w*|отгрузк\w*)\b', after, maxsplit=1, flags=re.I)[0]
+        building_match = building.search(after[:64])
+        address_text = re.sub(r'(?<!\w)yn(?!\w)', 'ул.', address[0], flags=re.I)
+        if building_match:
+            part = 'корп.' if building_match[1].casefold().startswith('корп') else 'стр.'
+            address_text += f', {part} {building_match[2]}'
+        city = re.search(r'\b(?:г(?:ород)?[. ]+([А-ЯЁ][а-яё-]+)|([А-ЯЁ][а-яё-]+)\s+г\b)', prefix)
+        if city:
+            address_text = f'{city[1] or city[2]}, {address_text}'
+        candidates.add(address_text)
+    return candidates.pop() if len(candidates)==1 else ''
+
+
 def transport_header(image,words,high_image,scratch,deadline,options):
     """Read number and date from explicitly labelled right-hand cells of form 1-Т."""
     w,h=image.size
@@ -1415,6 +1462,26 @@ def transport_header(image,words,high_image,scratch,deadline,options):
         agreed={v for v in values if values.count(v)>=2}
         if len(agreed)==1:result[key]=agreed.pop()
     return result
+
+
+def explicit_issue_date(text, invoice_number, transport):
+    """Prefer a date printed beside the document number or composition label."""
+    if transport:
+        matches = re.findall(r'(?im)^\s*дата\s+составления\s+(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b',text)
+    elif invoice_number:
+        matches = re.findall(
+            r'(?im)^.*документ об отгрузке.*(?:универсальный передаточный документ|УПД).*№\s*' + re.escape(invoice_number)
+            + r'\s+от\s+(\d{1,2})\s+(' + '|'.join(MONTHS) + r')\s+(20\d{2})\b', text)
+    else:
+        matches = []
+    dates = set()
+    for day, month, year in matches:
+        month = int(month) if transport else MONTHS.index(month.lower())+1
+        try:
+            dates.add(calendar_date(int(year),month,int(day)).isoformat())
+        except ValueError:
+            continue
+    return dates.pop() if len(dates)==1 else ''
 
 
 def complete_gross_amounts(rows, total):
@@ -1466,20 +1533,36 @@ def item_rows_before_signature(rows):
     return result
 
 
-def recognize(name, data):
+def recognize(name, data, *, budget_seconds=120):
     if not shutil.which("tesseract"):
         raise RecognitionError("На сервере нужно установить Tesseract с русским языком.")
     options = tesseract_options()
-    with TemporaryDirectory(prefix="bar-ocr-") as dirname:
+    with TemporaryDirectory(prefix="bar-ocr-") as dirname, ExitStack() as resources:
+        try:
+            from ruled_invoice import CellReader, bottle_pack, printed_header, printed_table
+            cell_reader = CellReader(os.fsencode(options[1]) if options else None)
+            resources.callback(cell_reader.cleanup.close)
+        except (ImportError, OSError, AttributeError):
+            cell_reader = None
         folder = Path(dirname)
-        deadline = monotonic()+120
+        deadline = monotonic() + budget_seconds
         pages = source_pages(folder,name,data)
-        all_rows, all_text, previews = [], [], []
+        all_rows, all_text, previews, page_angles = [], [], [], []
+        address_needs_review = False
         fields, total, angle = {}, "", None
         for index, page in enumerate(pages,1):
             image, words, combined, angle = scan_page(read_image(page),folder/"work.png",deadline,options,angle)
+            page_angles.append(angle)
             transport=bool(re.search(r'товарно\s*[-–—]?\s*транспортная\s+накладная',combined,re.I))
-            if transport:
+            ruled = None
+            if cell_reader:
+                try:
+                    ruled = printed_table(image, cell_reader, deadline, transport, all_rows)
+                except OSError:
+                    cell_reader = None
+            if ruled:
+                layout = None
+            elif transport:
                 layout = transport_grid(image, words)
             else:
                 layout = split_quantity_grid(image, words) or standard_upd_grid(image, words) or expanded_grid(image, words)
@@ -1493,10 +1576,44 @@ def recognize(name, data):
                         high_image=high_image.rotate(angle,expand=True)
                 except RecognitionError:
                     pass
-            rows, page_total = (extract_transport_rows(image,words,folder/"cell.png",deadline,options,layout,high_image) if transport else
-                                extract_expanded_rows(image,words,folder/"cell.png",deadline,options,layout,high_image)) if layout else ([], '')
+            rows, page_total = ruled or ((extract_transport_rows(image,words,folder/"cell.png",deadline,options,layout,high_image) if transport else
+                                extract_expanded_rows(image,words,folder/"cell.png",deadline,options,layout,high_image)) if layout else ([], ''))
             if not rows and not transport:
                 rows, page_total = extract_rows(image,words)
+            if (cell_reader and Path(name).suffix.lower()=='.pdf' and deadline-monotonic()>22
+                    and (not rows or any(not row.get('qty') for row in rows))):
+                # Lossless rendering can recover cell borders and decimal marks
+                # lost on the initial JPEG. Only combine rows with matching sums.
+                try:
+                    prefix = folder/f'grid-retry-{index}'
+                    command(['pdftoppm','-f',str(index),'-l',str(index),'-singlefile',
+                             '-scale-to','4000' if rows else '3000','-gray','-png',
+                             str(folder/'source.pdf'),str(prefix)],timeout=18)
+                    alternate = read_image(prefix.with_suffix('.png'))
+                    if angle:
+                        alternate = alternate.rotate(angle,expand=True)
+                    retry = printed_table(alternate,cell_reader,deadline,transport,all_rows)
+                    if retry and not rows:
+                        rows,page_total = retry
+                    elif retry and len(rows)==len(retry[0]) and all(
+                            a.get('gross') and a['gross']==b.get('gross')
+                            for a,b in zip(rows,retry[0])):
+                        for current,other in zip(rows,retry[0]):
+                            for key in ('qty','unit','netSum','vat'):
+                                if not current.get(key) and other.get(key):
+                                    current[key]=other[key]
+                            pack = bottle_pack(other['pos'])
+                            if pack and not bottle_pack(current['pos']):
+                                # Recover only the packaging fragment from the
+                                # second read of the same row, preserving its title.
+                                current['pos'] = re.sub(
+                                    r'(?i)(?<!\w)бут(?:ылка)?[.]?\s*\d+[,.]\d+[^;,]{0,20}$',
+                                    '', current['pos']).strip()
+                                volume, pieces = pack
+                                current['pos'] += f' БУТ {format(volume,"f")} л*{pieces}'
+                        page_total = page_total or retry[1]
+                except (OSError,RecognitionError):
+                    pass
             rows=item_rows_before_signature(rows)
             if index==1:
                 fields = invoice_fields(image, words)
@@ -1520,6 +1637,25 @@ def recognize(name, data):
                     fields.update(transport_header(image,words,high_image,folder/'transport-header.png',deadline,options))
                 if not fields['supplierInn'] and deadline-monotonic()>6:
                     fields['supplierInn']=retry_seller_inn(image,words,high_image,folder/'inn.png',deadline,options)
+                if cell_reader and not transport and deadline-monotonic()>5:
+                    try:
+                        printed = printed_header(image,cell_reader)
+                        if fields.get('deliveryAddress') and not re.search(
+                                r'документ|его адрес|платеж', fields['deliveryAddress'], re.I):
+                            printed.pop('deliveryAddress', None)
+                        fields.update(printed)
+                    except OSError:
+                        pass
+                issue_date = explicit_issue_date(combined, fields.get('number'), transport)
+                if issue_date:
+                    fields['date'] = issue_date
+                if not transport and not fields.get('deliveryAddress'):
+                    fields['deliveryAddress'] = wrapped_delivery_address(combined)
+                    address_needs_review = bool(fields['deliveryAddress'])
+                if fields.get('deliveryAddress'):
+                    fields['deliveryAddress'] = re.split(
+                        r'\s+(?:р/с|к/с|бик|в банке|банке|\d{12,})\b',
+                        fields['deliveryAddress'], maxsplit=1, flags=re.I)[0].strip(' ,;')
             if len(all_rows)+len(rows)>MAX_ROWS:
                 raise RecognitionError("В документе слишком много строк для одного предпросмотра.")
             all_rows.extend(rows)
@@ -1530,6 +1666,9 @@ def recognize(name, data):
             with io.BytesIO() as output:
                 image.save(output,format="JPEG",quality=72)
                 previews.append(base64.b64encode(output.getvalue()).decode("ascii"))
+        if address_needs_review:
+            for row in all_rows:
+                row['needsReview'] = True
         complete_gross_amounts(all_rows,total)
         total=validate_document_total(all_rows,total)
         text="\n\n".join(all_text)
@@ -1537,4 +1676,4 @@ def recognize(name, data):
         if re.search(r'товарно\s*[-–—]?\s*транспортная\s+накладная',text,re.I):
             warning="Распознана товарно-транспортная накладная (ТТН). Для сверки закупочной цены и НДС используйте соответствующий УПД или счёт-фактуру."
         return {**fields,"rows":all_rows,"total":total,"preview":previews,"ocrText":text,"documentWarning":warning,
-                "mode":"local-ocr"}
+                "mode":"local-ocr","pageAngles":page_angles}

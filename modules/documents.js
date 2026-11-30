@@ -573,13 +573,13 @@ function applyReceiving(doc,parsed,file){
     &&(number||inv.number?receiveKey(number)===receiveKey(inv.number):signature===rowSignature(inv.rows)));
   if(duplicate)throw new Error("Такая накладная уже есть в реестре. Проверьте дату, номер и поставщика.");
   const invoice={id:uid(),supplierInn:parsed.supplierInn||"",src:"receiving.invoice",date,supplier,sum:total/100,rows,status:"получена",number,filename:file.name,
-    ...(buyer?{buyer}:{}),
+    ...(buyer?{buyer}:{}),...(parsed.manualReceipt?{manualReceipt:true}:{}),
     ...(deliveryAddress?{deliveryAddress}:{}),
     ...(parsed.taxBasis?{taxBasis:parsed.taxBasis}:{}),...(parsed.sourceDocumentId?{sourceDocumentId:parsed.sourceDocumentId}:{}),
     ...(parsed.taxBasis==="gross"&&Number.isFinite(declared)&&cents(declared)===total&&!rows.some(r=>r.calculatedSum)?{totalVerified:true}:{})};
   S.data.invoices=S.data.invoices.concat(invoice);
   let automaticReceipt=false;
-  if(S.venue.autoReceipt!==false&&!isDemo()){
+  if(!invoice.manualReceipt&&S.venue.autoReceipt!==false&&!isDemo()){
     try{
       if(!invoice.totalVerified)
         throw new Error("Для автоматического прихода требуется сверенный итог и суммы строк с НДС.");

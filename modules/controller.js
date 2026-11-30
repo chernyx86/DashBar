@@ -371,6 +371,10 @@ app.addEventListener("input",ev=>{
   if(sheet?.t==="ocr"&&t.dataset.ocrKey){
     const target=t.dataset.ocrIndex===undefined?sheet:sheet.rows[Number(t.dataset.ocrIndex)];
     if(target)target[t.dataset.ocrKey]=t.value;
+    if(target&&(t.dataset.ocrIndex!==undefined||t.dataset.ocrKey==="total")){
+      const overview=document.getElementById("ocr-overview")?.parentElement;
+      if(overview)overview.outerHTML=ocrOverview(sheet);
+    }
     if(target&&t.dataset.ocrIndex!==undefined){const summary=document.getElementById("ocr-summary-"+t.dataset.ocrIndex);if(summary)summary.textContent=ocrRowSummary(target);}
     if(target&&t.dataset.ocrKey==="pos"&&t.dataset.ocrIndex!==undefined){
       delete target.stockMatch;
@@ -421,7 +425,7 @@ app.addEventListener("submit",ev=>{
   ev.preventDefault();
   if(ev.target.dataset.f==="confirmocr")return confirmOcr();
   if(ev.target.dataset.f==="mapinvoice")return saveInvoiceMapping(ev.target);
-  if(["directintake","connectintake","configureintake","importqueue","queuedexports"].includes(ev.target.dataset.f))return submitIncoming(ev.target);
+  if(["directintake","connectintake","configureintake","importqueue","queuedexports","queuephotos"].includes(ev.target.dataset.f))return submitIncoming(ev.target);
   if(ev.target.dataset.f==="chat"){const el=document.getElementById("chat-in");const v=el.value.trim();if(v&&!chatBusy){draft="";sendChat(v,ev.target.elements?.external?.checked===true);}}
 });
 function importBackup(file){
