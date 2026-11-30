@@ -304,10 +304,12 @@ function invoiceResults(invoices){
     });
   }):invoices;
   const shown=found.slice(0,invoiceSearch.limit);
+  const prices=matrixByPosition();
   return `<p class="muted" role="status">${words.length?`Найдено: ${found.length} из ${invoices.length}`:`Накладных: ${invoices.length}`}</p>
     ${shown.length?`<div class="list">${shown.map(invoice=>`<details class="doc invoice" data-invoice-id="${esc(invoice.id)}">
       <summary><b>${esc(invoice.supplier||"Поставщик не указан")}${invoice.number?" · № "+esc(invoice.number):""}</b>
-      <span class="muted">${invoice.date?ruDate(invoice.date):"Дата не указана"} · ${invoice.rows.length} строк · ${exactMoney(invoice.sum)}</span></summary>
+      <span class="muted">${invoice.date?ruDate(invoice.date):"Дата не указана"} · ${invoice.rows.length} строк · ${exactMoney(invoice.sum)}</span>
+      <span class="muted">${priceDeviationSummary(invoiceChecks(invoice,prices))}</span></summary>
       <p class="muted">${invoiceReceiptStatus(invoice)}${invoice.filename?" · "+esc(invoice.filename):""}</p>
       ${invoice.autoReceiptIssue&&!invoice.receiptAt?`<p class="muted">${esc(invoice.autoReceiptIssue)}</p>`:""}
       ${invoice.buyer?`<p class="muted">Покупатель · ${esc(invoice.buyer)}</p>`:""}
@@ -321,13 +323,26 @@ function paintInvoiceResults(){
   const target=document.getElementById("invoice-results");
   if(target)target.innerHTML=invoiceResults(invoicesByDate());
 }
+function priceDeviationSummary(checks){
+  const compared=checks.filter(c=>c.matrix).length;
+  if(!compared)return "Цены не сверены";
+  const deviations=priceControl(checks).length;
+  return (deviations?"Отклонений цены: "+deviations:"Отклонений от 5% нет")+
+    (compared<checks.length?" · сверено "+compared+" из "+checks.length:"");
+}
 function invoiceRows(invoice){
   const tax=invoice.taxBasis==="gross"?" с НДС":"";
   const rows=invoice.rows.map(row=>{const p=invoicePack(row);return [invoiceDisplayName(row),fmt(row.qty,4)+(row.unit?" "+row.unit:""),invoicePackLabel(row),exactMoney(row.sum/row.qty),p?exactMoney(row.sum/p.baseQty)+"/"+p.baseUnit:"—",exactMoney(row.sum)];});
   const canMap=!invoice.receiptAt&&invoice.status!=="проведена";
+  const checks=invoiceChecks(invoice);
+  const deviations=priceControl(checks);
+  const unmatched=checks.filter(c=>!c.matrix).length;
   return table(["Позиция","Кол-во","Фасовка и объём","Цена"+tax,"Цена ед. учёта","Сумма"+tax],rows)+
     (!invoice.taxBasis?'<p class="muted">Налоговая основа стоимости в исходнике не подтверждена.</p>':"")+
     (invoice.rows.some(r=>r.calculatedSum)?'<p class="muted">Для строк без суммы в исходнике стоимость рассчитана из количества и указанной цены. Сверьте с оригиналом.</p>':"")+
+    `<details class="card"><summary>Отклонения цены · ${deviations.length||priceDeviationSummary(checks)}</summary>
+      ${deviations.length?table(["Позиция","Поставщик","Цена в матрице","Цена в накладной","Отклонение"],deviations):""}
+      ${unmatched?`<p class="muted">Строк без сверки: ${unmatched}. Для сравнения нужна цена в матрице для той же позиции, поставщика, единицы и основы НДС.</p>`:""}</details>`+
     (canMap?`<button class="btn s" data-a="mapinvoice" data-id="${esc(invoice.id)}">Сопоставить со складом</button>`:"");
 }
 function vReceiving(){
@@ -391,7 +406,8 @@ function renderOcr(s){
     ${["qty","netPrice","netSum","vat","gross","total"].includes(key)?'inputmode="decimal"':key==="date"?'type="date"':""} value="${esc(value)}" ${required?"required":""}></label>`;
   const calculatedLabels={qty:"количество",netPrice:"цена",netSum:"сумма без НДС",vat:"НДС",gross:"сумма с НДС"};
   const pending=s.rows.filter(row=>row.needsReview||!row.pos||!row.unit||["qty","gross"].some(key=>row[key]==="" )).length;
-  return `<h2>Проверить накладную</h2><p class="muted">${esc(s.name)} · ${s.mode==="edi-xml"?"XML УПД":s.mode==="visual-ocr"?"Визуальное распознавание":"Локальное распознавание"}</p>
+  const method=s.mode==="edi-xml"?"XML УПД разобран на сервере":s.mode==="visual-ocr"?"Визуальное распознавание на сервере":"OCR на сервере DashBar";
+  return `<h2>Проверить накладную</h2><p class="muted">${esc(s.name)} · ${method}</p>
     <p>Сверьте поставщика, покупателя, дату, фасовку, количество, цену, НДС и итог с оригиналом. Все поля можно исправить.</p>
     <p class="muted">${catalog.length?`Справочник бара: ${catalog.length} позиций. Выберите подходящее название, если оно предложено.`:"Загрузите остатки или инвентаризацию в разделе «Склад», чтобы получать подсказки по названиям товаров."}</p>
     <div class="res" role="status"><b>Строк распознано: ${s.detectedRows}</b><span>${pending?`Нужно проверить: ${pending}.`:"Сверьте данные с оригиналом перед сохранением."}</span></div>
@@ -427,8 +443,9 @@ function renderOcr(s){
     <button class="btn s" type="button" data-a="ocradd" ${s.rows.length>=100?"disabled":""}>Добавить строку</button>
     ${input(s.documentWarning?"Итог по документу":"Итог по документу с НДС","total",s.total)}
     <p class="muted" role="status">${esc(s.error||"")}</p>
-    <button class="btn p">Подтвердить и сохранить</button>
-    ${s.manualReceipt?'<p class="muted">После сверки сохраните накладную. Приход подтверждается отдельно в реестре.</p>':S.venue.autoReceipt!==false?'<p class="muted">При полном совпадении адреса и складских позиций накладная автоматически попадёт на склад DashBar.</p>':""}
+    <button class="btn p" type="submit" value="receipt">Сохранить и оприходовать</button>
+    <button class="btn s" type="submit" value="register">Сохранить в реестр</button>
+    ${s.manualReceipt?'<p class="muted">Приход увеличивает остатки в DashBar. Из реестра приход можно подтвердить позже.</p>':S.venue.autoReceipt!==false?'<p class="muted">При полном совпадении адреса и складских позиций накладная автоматически попадёт на склад DashBar.</p>':""}
     </form>
     ${s.ocrText?`<details class="card"><summary>Исходный текст распознавания (для диагностики)</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;margin:0">${esc(s.ocrText)}</pre></details>`:""}`;
 }
@@ -453,7 +470,7 @@ async function openOcr(item,state,mode){
   if(panel)panel.scrollTop=0;
   return "Проверьте распознанную накладную.";
 }
-function persistOcrDraft(draft,automaticOnly=false){
+function persistOcrDraft(draft,automaticOnly=false,confirmReceipt=false){
     if(!draft.supplier.trim()||!draft.number.trim()||parseDate(draft.date)!==draft.date||!draft.date)
       throw new Error("Проверьте поставщика, номер и дату накладной.");
     if(draft.supplierInn&&!/^(?:\d{10}|\d{12})$/.test(draft.supplierInn.trim()))
@@ -485,28 +502,32 @@ function persistOcrDraft(draft,automaticOnly=false){
     const rows=[...sourceRows,{pos:"Итого",sum:String(total/100)}];
     let res;
     commitReceiving(()=>{
-      res=applyReceiving("invoice",{title:"Накладная · распознана и проверена",rows,metadata:[],automaticOnly,manualReceipt:draft.manualReceipt,
+      res=applyReceiving("invoice",{title:"Накладная · распознана и проверена",rows,metadata:[],automaticOnly,confirmReceipt,manualReceipt:draft.manualReceipt||(!automaticOnly&&!confirmReceipt),
         sourceDocumentId:draft.queueId,supplierInn:draft.supplierInn?.trim(),buyer:draft.buyer?.trim(),deliveryAddress:draft.deliveryAddress?.trim(),taxBasis:draft.documentWarning?"":"gross"},{name:draft.name});
-      S.sec.receiving.docs={...S.sec.receiving.docs,invoice:{name:draft.name,res,local:true}};
+      S.sec.receiving.docs={...S.sec.receiving.docs,invoice:{name:draft.name,res,server:true}};
     });
     return res;
 }
 async function acknowledgeOcr(draft,res){
-  const message=res.automaticReceipt?"Накладная сохранена, приход автоматически отражён на складе DashBar.":"Накладная сохранена в реестре.";
+  const message=res.automaticReceipt?"Накладная сохранена, приход автоматически отражён на складе DashBar.":res.receiptPosted?"Приход отражён на складе DashBar.":"Накладная сохранена в реестре.";
   try{
     await incomingRequest("/documents/"+draft.queueId+"/reviewed",{method:"POST"});
     incoming.queue=incoming.queue.filter(r=>r.id!==draft.queueId);
     return message;
   }catch(e){return message+" Сервер не снял её с очереди. Уберите файл после проверки.";}
 }
-function confirmOcr(){
+function confirmOcr(post=false){
   const draft=sheet;
   if(draft?.t!=="ocr"||incoming.busy)return;
   try{
-    const res=persistOcrDraft(draft);
-    sheet={t:"receivingsources"};
+    const res=persistOcrDraft(draft,false,post);
+    sheet=res.receiptPosted?null:{t:"receivingsources"};
     render(true);
-    return runIncoming(()=>acknowledgeOcr(draft,res));
+    return runIncoming(async()=>{
+      const message=await acknowledgeOcr(draft,res);
+      if(res.receiptPosted)toast(message);
+      return message;
+    });
   }catch(e){draft.error=e.message;render(true);}
 }
 function incomingQueue(){
@@ -779,9 +800,8 @@ function invoiceAccountingRow(row){
   const qty=invoiceQuantityIn(row,match.unit),sum=readNumber(row.sum);
   return qty>0&&Number.isFinite(sum)?{...row,pos:match.name,unit:match.unit,qty,price:sum/qty}:row;
 }
-function invoiceChecks(){
-  const prices=matrixByPosition();
-  return S.data.invoices.flatMap(inv=>inv.rows.map((source,index)=>{
+function invoiceChecks(invoice,prices=matrixByPosition()){
+  return (invoice?[invoice]:S.data.invoices).flatMap(inv=>inv.rows.map((source,index)=>{
     const row=invoiceAccountingRow(source);
     const candidate=prices.get(receiveKey(row.pos));
     const sameUnit=receiveUnit(row.unit)&&receiveUnit(row.unit)===receiveUnit(candidate?.unit);

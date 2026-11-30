@@ -273,7 +273,7 @@ function secFindings(k){
 }
 function resBlock(r,receiving=false){
   const x=r.res;
-  return `<div class="res"><div class="between"><b>${esc(x.doc_type||"Документ")}</b><span class="badge ${x.fits===false?"w":""}">${x.fits===false?"Не тот документ":(r.local?"Разобрано на устройстве":"Разобрано ИИ")}</span></div>
+  return `<div class="res"><div class="between"><b>${esc(x.doc_type||"Документ")}</b><span class="badge ${x.fits===false?"w":""}">${x.fits===false?"Не тот документ":(r.server?"Разобрано на сервере":r.local?"Разобрано на устройстве":"Разобрано ИИ")}</span></div>
    ${x.period?`<span class="muted">Период: ${esc(x.period)}</span>`:""}<span>${esc(x.summary||"")}</span>
    ${x.fits_comment?`<span class="muted">${esc(x.fits_comment)}</span>`:""}
    ${!receiving&&(x.missing||[]).length?`<span class="muted"><b>Чего не хватает:</b> ${esc(x.missing.join("; "))}</span>`:""}

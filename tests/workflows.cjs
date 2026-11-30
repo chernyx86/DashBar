@@ -838,6 +838,31 @@ assert.equal(visionPilot.run('catalogSuggestions({supplier:"Поставщик"}
 assert.equal(visionPilot.run('catalogSuggestions({supplier:"Поставщик"},{pos:""}).length'),1);
 assert.throws(()=>visionPilot.run('prepareReceipt({manualReceipt:true},true)'),/Подтвердите приход/);
 console.log("PASS: pilot units, vendor-specific suggestions and manual receipt");
+const receiveAndPost=test({mode:"own",step:"app",tab:"receiving",venue:{name:"Пилот",stockName:"Бар"},
+  sec:{stock:{docs:{rest:{res:{snapshot:{date:"2026-10-01",warehouse:"Бар"}}}}}},
+  data:{stock:{"Сироп тест 0,5 л":{qty:2,unit:"л"}},
+    prices:{"Сироп тест 0,5 л":{supplier:"Поставщик",unit:"л",price:100,taxBasis:"gross"}}}});
+receiveAndPost.context.receiptDraft={t:"ocr",mode:"visual-ocr",manualReceipt:true,name:"scan.pdf",queueId:341,
+  supplier:"Поставщик",number:"POST-1",date:"2026-10-02",total:"120",preview:[],detectedRows:1,
+  rows:[{pos:"Сироп тест 0,5 л",unit:"бут",qty:"2",gross:"120"}]};
+receiveAndPost.context.fetch=async()=>Response.json({ok:true});
+receiveAndPost.run('incoming.token="test";incoming.connected=true;sheet=receiptDraft');
+assert.match(receiveAndPost.run("renderOcr(receiptDraft)"),/Сохранить и оприходовать/);
+receiveAndPost.appEvents.submit({preventDefault(){},target:{dataset:{f:"confirmocr"}},submitter:{value:"receipt"}});
+assert.equal(receiveAndPost.run('effectiveStock()["Сироп тест 0,5 л"].qty'),3);
+assert.equal(receiveAndPost.state().data.receipts.length,1);
+assert.equal(receiveAndPost.state().sec.receiving.docs.invoice.server,true);
+assert.match(receiveAndPost.run("invoiceRows(S.data.invoices[0])"),/Отклонения цены · 1/);
+assert.match(receiveAndPost.run("invoiceRows(S.data.invoices[0])"),/\+20%/);
+assert.match(receiveAndPost.body(),/Отклонений цены: 1/);
+assert.throws(()=>receiveAndPost.run("persistOcrDraft(receiptDraft,false,true)"),/уже есть в реестре/);
+assert.throws(()=>receiveAndPost.run('persistOcrDraft({...receiptDraft,number:"OLD",date:"2026-10-01"},false,true)'),/Дата накладной/);
+assert.equal(receiveAndPost.run("S.data.invoices.length"),1);
+receiveAndPost.run('persistOcrDraft({...receiptDraft,number:"REGISTER",queueId:342})');
+assert.equal(receiveAndPost.run("S.data.invoices.length"),2);
+assert.equal(receiveAndPost.run('effectiveStock()["Сироп тест 0,5 л"].qty'),3);
+console.log("PASS: confirmed scan posts converted quantities once, rollback, register-only and per-invoice price deviations");
+
 const renamedStock=test({mode:"own",step:"app",tab:"stock",venue:{name:"Тест",stockName:"Старое название"},sec:{stock:{docs:{rest:{res:{snapshot:{date:"2026-10-01",warehouse:"Старое название"}}}}}},data:{stock:{Тоник:{qty:10,unit:"шт"}},receipts:[{date:"2026-10-04",warehouse:"Старое название",rows:[{pos:"Тоник",qty:2,unit:"шт"}]}]}});
 const renamedBook=xlsx.utils.book_new();
 xlsx.utils.book_append_sheet(renamedBook,xlsx.utils.aoa_to_sheet([["Остатки на складах"],["На 03.10.2026"],["Название товара","Ед. изм.","Напитки","Бар новый","Кухня","Итого"],["Тоник","шт",7,12,99,118]]),"Остатки");
