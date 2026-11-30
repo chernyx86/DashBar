@@ -48,3 +48,27 @@ class ExplicitDateTest(unittest.TestCase):
         line = 'Документ об отгрузке УПД № 31141 от 05 ноября 2026 г.'
         self.assertEqual(explicit_issue_date(line, '31141', False), '2026-11-05')
         self.assertEqual(explicit_issue_date(line, '11141', False), '')
+
+
+class WrappedConsigneeTest(unittest.TestCase):
+    def test_reads_a_wrapped_consignee_block(self):
+        from ocr import wrapped_delivery_address
+
+        text = ('Грузопопучатель вн.тер. г. муниципальный округ\n'
+                'и его адрес. Центральный,\n'
+                'ул Тестовая, д. 7, ctp. 2\n(4)')
+        self.assertEqual(wrapped_delivery_address(text), 'ул Тестовая, д. 7, стр. 2')
+
+    def test_ignores_the_buyers_address(self):
+        from ocr import wrapped_delivery_address
+
+        self.assertEqual(wrapped_delivery_address(
+            'Грузополучатель и его адрес: он же (4)\n'
+            'Покупатель ООО Тест\nул Тестовая, д. 7'), '')
+
+    def test_does_not_choose_between_two_addresses(self):
+        from ocr import wrapped_delivery_address
+
+        self.assertEqual(wrapped_delivery_address(
+            'Грузополучатель и его адрес: ул Тестовая, д. 7\n'
+            'ул Северная, д. 3'), '')

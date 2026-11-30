@@ -1389,6 +1389,51 @@ def delivery_address(image,words):
     return unique[0] if len(unique)==1 else ''
 
 
+def wrapped_delivery_address(text):
+    """Recover a street and building in a wrapped, labelled consignee block."""
+    lines = text.splitlines()
+    label = re.compile(r'\bгрузопо[лп]учатель\b', re.I)
+    end = re.compile(
+        r'\(4\)|\b(?:к\s+плат[её]ж\w*|покупатель|грузоотправитель|'
+        r'адрес\s+покупателя|идентификатор|об\s+отгрузке)\b', re.I)
+    streets = r'(?:улица|ул\.?|yn|переулок|пер\.?|проспект|пр-т|шоссе|наб\.?|бульвар|площадь)'
+    name = r'[А-ЯЁ][А-Яа-яЁё-]{1,39}'
+    house = r'(?:дом|д\.)\s*№?\s*\d+(?:/\d+)?[А-Яа-я]?(?!\w)'
+    street_house = re.compile(
+        rf'(?<!\w)(?:{streets}\s+{name}|{name}\s+{streets})\s*,?\s*{house}', re.I)
+    building = re.compile(
+        r'(?<!\w)(стр(?:оение)?\.?|ctp\.?|корп(?:ус)?\.?)\s*(\d+[А-Яа-я]?)(?!\w)', re.I)
+    candidates = set()
+    for index, line in enumerate(lines):
+        match = label.search(line)
+        if not match:
+            continue
+        # Per-line OCR can interleave labels from the adjacent form column.
+        tail = ' '.join([line[match.end():], *lines[index+1:index+4]])
+        addresses = list(street_house.finditer(tail))
+        if len(addresses) != 1:
+            continue
+        address = addresses[0]
+        prefix = tail[:address.start()]
+        if end.search(prefix) or not re.search(r'\bи\s+его\b', prefix, re.I):
+            continue
+        after = tail[address.end():]
+        # A side-column label can occur before the building number on the
+        # next line. Only accept a building marker before the next role.
+        after = re.split(r'\(4\)|\b(?:покупатель|грузоотправитель|'
+                         r'плат[её]ж\w*|отгрузк\w*)\b', after, maxsplit=1, flags=re.I)[0]
+        building_match = building.search(after[:64])
+        address_text = re.sub(r'(?<!\w)yn(?!\w)', 'ул.', address[0], flags=re.I)
+        if building_match:
+            part = 'корп.' if building_match[1].casefold().startswith('корп') else 'стр.'
+            address_text += f', {part} {building_match[2]}'
+        city = re.search(r'\b(?:г(?:ород)?[. ]+([А-ЯЁ][а-яё-]+)|([А-ЯЁ][а-яё-]+)\s+г\b)', prefix)
+        if city:
+            address_text = f'{city[1] or city[2]}, {address_text}'
+        candidates.add(address_text)
+    return candidates.pop() if len(candidates)==1 else ''
+
+
 def transport_header(image,words,high_image,scratch,deadline,options):
     """Read number and date from explicitly labelled right-hand cells of form 1-Т."""
     w,h=image.size
@@ -1503,6 +1548,7 @@ def recognize(name, data):
         deadline = monotonic()+120
         pages = source_pages(folder,name,data)
         all_rows, all_text, previews, page_angles = [], [], [], []
+        address_needs_review = False
         fields, total, angle = {}, "", None
         for index, page in enumerate(pages,1):
             image, words, combined, angle = scan_page(read_image(page),folder/"work.png",deadline,options,angle)
@@ -1603,6 +1649,9 @@ def recognize(name, data):
                 issue_date = explicit_issue_date(combined, fields.get('number'), transport)
                 if issue_date:
                     fields['date'] = issue_date
+                if not transport and not fields.get('deliveryAddress'):
+                    fields['deliveryAddress'] = wrapped_delivery_address(combined)
+                    address_needs_review = bool(fields['deliveryAddress'])
                 if fields.get('deliveryAddress'):
                     fields['deliveryAddress'] = re.split(
                         r'\s+(?:р/с|к/с|бик|в банке|банке|\d{12,})\b',
@@ -1617,6 +1666,9 @@ def recognize(name, data):
             with io.BytesIO() as output:
                 image.save(output,format="JPEG",quality=72)
                 previews.append(base64.b64encode(output.getvalue()).decode("ascii"))
+        if address_needs_review:
+            for row in all_rows:
+                row['needsReview'] = True
         complete_gross_amounts(all_rows,total)
         total=validate_document_total(all_rows,total)
         text="\n\n".join(all_text)
