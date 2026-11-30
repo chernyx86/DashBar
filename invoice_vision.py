@@ -21,6 +21,7 @@ class VisionError(Exception):
 HEADER = ("supplier", "supplierInn", "buyer", "deliveryAddress", "number", "date", "total")
 ITEM = ("pos", "unit", "qty", "netPrice", "netSum", "vat", "gross")
 NUMERIC = ITEM[2:]
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
 RESPONSES_URL = "https://api.openai.com/v1/responses"
 INSTRUCTIONS = (
     "Перепиши печатные данные УПД из изображений всех страниц в порядке страниц. "
@@ -141,7 +142,7 @@ def verified_draft(extraction, images):
             "mode": "visual-ocr", "ocrText": "", "documentWarning": ""}
 
 
-async def read_visual_invoice(client, key, model, images):
+async def read_visual_invoice(client, key, model, images, timeout=90.0):
     payload = {
         "model": model, "store": False, "max_output_tokens": 14000,
         "instructions": INSTRUCTIONS,
@@ -154,7 +155,7 @@ async def read_visual_invoice(client, key, model, images):
     }
     try:
         response = await client.post(RESPONSES_URL, headers={"Authorization": "Bearer " + key},
-                                     json=payload, timeout=90.0, follow_redirects=False)
+                                     json=payload, timeout=timeout, follow_redirects=False)
         response.raise_for_status()
         body = response.json()
         if body.get("status") != "completed":
@@ -167,3 +168,68 @@ async def read_visual_invoice(client, key, model, images):
     except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as error:
         raise VisionError("Визуальное распознавание временно недоступно.") from error
     return verified_draft(extraction, images)
+
+
+async def read_gemini_invoice(client, key, model, images, timeout=50.0):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}", model):
+        raise VisionError("Настройка модели Gemini недействительна.")
+    payload = {
+        "systemInstruction": {"parts": [{"text": INSTRUCTIONS}]},
+        "contents": [{"role": "user", "parts": [
+            {"text": "Прочитай УПД. Изображения переданы в порядке страниц."},
+            *[{"inlineData": {"mimeType": "image/jpeg", "data": page}} for page in images],
+        ]}],
+        "generationConfig": {"responseMimeType": "application/json",
+                             "responseJsonSchema": SCHEMA, "maxOutputTokens": 14000},
+    }
+    try:
+        response = await client.post(
+            GEMINI_URL + model + ":generateContent",
+            headers={"x-goog-api-key": key}, json=payload, timeout=timeout,
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+        candidate = response.json()["candidates"][0]
+        if candidate.get("finishReason") != "STOP":
+            raise ValueError("Incomplete response")
+        text = "".join(part["text"] for part in candidate["content"]["parts"]
+                       if "text" in part and not part.get("thought"))
+        extraction = json.loads(text)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
+        raise VisionError("Gemini не вернул черновик накладной.") from error
+    return verified_draft(extraction, images)
+
+
+def invoice_coverage(draft):
+    required = ("supplier", "buyer", "deliveryAddress", "number", "date")
+    return sum(bool(draft.get(key)) for key in required)
+
+
+def same_invoice_values(first, second):
+    def normalized(value):
+        return " ".join(str(value).strip().casefold().replace("ё", "е").split())
+
+    def fields(data, keys):
+        return tuple(normalized(data.get(key, "")) for key in keys)
+
+    if fields(first, HEADER[:-1]) != fields(second, HEADER[:-1]):
+        return False
+    if Decimal(first["total"]) != Decimal(second["total"]):
+        return False
+    left, right = first["rows"], second["rows"]
+    return len(left) == len(right) and all(
+        fields(a, ("pos", "unit")) == fields(b, ("pos", "unit"))
+        and Decimal(a["qty"]) == Decimal(b["qty"])
+        and Decimal(a["gross"]) == Decimal(b["gross"])
+        for a, b in zip(left, right)
+    )
+
+
+def select_visual_draft(local, drafts):
+    """Prefer the draft with more identified header fields, preserving conflicts for review."""
+    selected = max(drafts, key=invoice_coverage)
+    if len(drafts) > 1 and not all(same_invoice_values(selected, draft) for draft in drafts):
+        selected["recognitionNote"] = "OpenAI и Gemini прочитали поля по-разному. Сверьте черновик с оригиналом."
+    if local and local.get("total") and invoice_coverage(local) > invoice_coverage(selected):
+        return {**local, "recognitionNote": "В локальном черновике больше реквизитов. Сверьте его с оригиналом."}
+    return selected

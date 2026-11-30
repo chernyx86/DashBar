@@ -1533,7 +1533,7 @@ def item_rows_before_signature(rows):
     return result
 
 
-def recognize(name, data):
+def recognize(name, data, *, budget_seconds=120):
     if not shutil.which("tesseract"):
         raise RecognitionError("На сервере нужно установить Tesseract с русским языком.")
     options = tesseract_options()
@@ -1545,7 +1545,7 @@ def recognize(name, data):
         except (ImportError, OSError, AttributeError):
             cell_reader = None
         folder = Path(dirname)
-        deadline = monotonic()+120
+        deadline = monotonic() + budget_seconds
         pages = source_pages(folder,name,data)
         all_rows, all_text, previews, page_angles = [], [], [], []
         address_needs_review = False

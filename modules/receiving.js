@@ -83,12 +83,20 @@ function invoicePack(row){
   }
   return countable?{baseUnit:"шт",baseQty:pieces,pieceQty:pieces,packCount:null,volume:null,volumeUnit:"шт"}:null;
 }
+function invoiceStockUnit(row){
+  const name=receiveKey(row.stockMatch?.name||row.pos);
+  const words=name.match(/[\p{L}]+/gu)||[];
+  if(words.some(word=>/^(?:вин[оа]|шампанск|игрист|водк|ром$|джин|текил|виски|коньяк|в(?:е|э)рмут|бурбон|лик[её]р|настойк|бренди|алкогол|пюре|кордиал|сироп)/.test(word)))return "л";
+  if(words.some(word=>/^(?:вод[аыу]|кол[аыу]|тоник|пиво|пивн|сок)/.test(word)))return "шт";
+  return invoicePack(row)?.baseUnit||receiveUnit(row.unit);
+}
 function invoiceQuantityIn(row,target){
   const direct=convertQuantity(readNumber(row.qty),row.unit,target);
   if(direct!==null)return direct;
   const pack=invoicePack(row);
   if(!pack)return null;
   if(receiveUnit(target)==="шт"&&pack.pieceQty!==null)return pack.pieceQty;
+  if(receiveUnit(target)==="л"&&pack.volumeUnit==="л"&&pack.volume!==null&&pack.pieceQty!==null)return pack.volume*pack.pieceQty;
   if(receiveUnit(target)==="бут"&&pack.pieceQty!==null&&/(?:бутыл|(?:^|\s)бут(?:[.\s]|$))/i.test(row.pos+" "+row.unit))return pack.pieceQty;
   return convertQuantity(pack.baseQty,pack.baseUnit,target);
 }
@@ -114,6 +122,7 @@ function invoiceCatalog(){
   for(const [name,row] of Object.entries(effectiveStock()))add(name,row.unit);
   for(const count of S.data.counts)for(const row of count.rows||[])add(row.pos,row.unit);
   for(const inv of S.data.invoices)if(inv.receiptAt)for(const row of inv.rows||[])if(row.stockMatch)add(row.stockMatch.name,row.stockMatch.unit);
+  for(const [name,row] of Object.entries(S.data.prices))add(name,row.unit);
   return [...entries.values()];
 }
 const catalogGeneric=new Set(["пиво","пивной","напиток","вино","игр","сортовое","сух","сухое","бел","белое","красное","чай","кофе","водка","ром","джин","виски","ликер","бут","бутылка","упак","категории","креп","емк","шт","грамм","бар"]);
@@ -159,7 +168,25 @@ function sameCatalogSupplier(invoice,prior){
   return !!receiveKey(invoice.supplier)&&receiveKey(invoice.supplier)===receiveKey(prior.supplier);
 }
 function catalogSuggestions(invoice,row,catalog=invoiceCatalog()){
-  const tokens=catalogTokens(row.pos);if(!tokens.length)return [];
+  const tokens=catalogTokens(row.pos);
+  if(!String(row.pos||"").trim()){
+    if(!invoice.supplier&&!invoice.supplierInn)return [];
+    const recent=new Map();
+    const add=(name,unit,where)=>{
+      if(!name)return;
+      const key=receiveKey(name)+"|"+receiveUnit(unit);
+      if(!recent.has(key))recent.set(key,{name,unit,where});
+    };
+    for(const prior of invoicesByDate()){
+      if(!sameCatalogSupplier(invoice,prior))continue;
+      for(const row of prior.rows||[])add(row.stockMatch?.name||row.pos,row.stockMatch?.unit||row.unit,"история поставщика");
+    }
+    for(const [name,value] of Object.entries(S.data.prices)){
+      if(sameCatalogSupplier(invoice,value))add(name,value.unit,"матрица цен");
+    }
+    return [...recent.values()].slice(0,5);
+  }
+  if(!tokens.length)return [];
   const sourceNames=[...quotedProductNames(row.pos),row.pos];
   const sourcePhonetics=sourceNames.map(catalogPhoneticTokens).filter(t=>t.length);
   const sourceSizes=catalogSizes(row.pos),history=new Map();
@@ -208,13 +235,19 @@ function ocrCatalogHints(invoice,row,index,catalog){
   const shortName=display!==row.pos?`<p class="muted">Название для реестра: ${esc(display)}</p>`:"";
   const candidates=catalogSuggestions(invoice,row,catalog);
   if(!candidates.length)return shortName;
-  return shortName+`<div class="res"><b>Возможные позиции вашего бара</b>${candidates.map((item,j)=>`<button type="button" class="link" data-a="ocrcatalog" data-i="${index}" data-j="${j}">${esc(item.name)} · ${esc(item.unit)}${item.learned?" · история поставщика":" · справочник"}</button>`).join("")}</div>`;
+  return shortName+`<div class="res"><b>Возможные позиции вашего бара</b>${candidates.map((item,j)=>`<button type="button" class="link" data-a="ocrcatalog" data-i="${index}" data-j="${j}">${esc(item.name)} · ${esc(item.unit)}${item.where?" · "+esc(item.where):item.learned?" · история поставщика":" · справочник"}</button>`).join("")}</div>`;
 }
 function selectOcrCatalog(index,choice){
   if(sheet?.t!=="ocr"||!sheet.rows[index])return;
   const row=sheet.rows[index],item=catalogSuggestions(sheet,row)[choice];
   if(!item)return;
-  row.stockMatch={name:item.name,unit:item.unit};render(true);
+  if(!String(row.pos||"").trim()){
+    row.pos=item.name;
+    row.needsReview=true;
+  }else if(item.unit){
+    row.stockMatch={name:item.name,unit:item.unit};
+  }
+  render(true);
 }
 function suggestedStockMatch(invoice,row){
   if(row.stockMatch)return row.stockMatch;
@@ -243,7 +276,7 @@ function saveInvoiceMapping(form){
       if(!name){const {stockMatch,...rest}=row;return rest;}
       const key=receiveKey(name),existing=index.get(key);
       if(index.has(key)&&!existing)throw new Error(`«${name}»: несколько складских позиций с таким названием.`);
-      const unit=existing?.unit||invoicePack(row)?.baseUnit||receiveUnit(row.unit);
+      const unit=existing?.unit||invoiceStockUnit(row);
       if(invoiceQuantityIn(row,unit)===null)throw new Error(`«${row.pos}»: не удалось перевести количество в ${unit}. Проверьте фасовку.`);
       return {...row,stockMatch:{name:existing?.name||name,unit}};
     });
@@ -251,7 +284,7 @@ function saveInvoiceMapping(form){
     commitReceiving(()=>{
       const updated={...inv,deliveryAddress:String(fields.get("address")||"").trim(),rows};
       S.data.invoices=S.data.invoices.map(i=>i.id===inv.id?updated:i);
-      if(S.venue.autoReceipt!==false&&updated.totalVerified){
+      if(!updated.manualReceipt&&S.venue.autoReceipt!==false&&updated.totalVerified){
         try{const prepared=prepareReceipt(updated,true);recordReceipt(updated,prepared,true);posted=true;}
         catch(error){updated.autoReceiptIssue=error.message;}
       }
@@ -322,7 +355,7 @@ function vReceiving(){
 }
 const incoming={driveLink:"",token:"",queue:[],nextCursor:null,notice:"",connected:false,assistantAvailable:false,busy:false};
 const scanImage=/\.(?:jpe?g|png|webp)$/i;
-const incomingLabels={drive:"Google Drive",sheets:"Google Таблицы",telegram:"Telegram",external:"Входящий API",edi:"ЭДО",docsinbox:"DocsInBox"};
+const incomingLabels={drive:"Google Drive",sheets:"Google Таблицы",telegram:"Telegram",external:"Входящий API",edi:"ЭДО",docsinbox:"DocsInBox",photos:"Фото с телефона"};
 const intakeKind=`<select class="in" name="kind" aria-label="Тип документа"><option value="invoice">Накладная</option><option value="matrix">Матрица цен</option></select>`;
 const intakeOnServer=()=>!document.documentElement.hasAttribute?.("data-standalone")&&
   ["http:","https:"].includes(location.protocol);
@@ -395,19 +428,19 @@ function renderOcr(s){
     ${input(s.documentWarning?"Итог по документу":"Итог по документу с НДС","total",s.total)}
     <p class="muted" role="status">${esc(s.error||"")}</p>
     <button class="btn p">Подтвердить и сохранить</button>
-    ${s.mode==="visual-ocr"?'<p class="muted">Сверьте черновик визуального распознавания и подтвердите его перед приходом.</p>':S.venue.autoReceipt!==false?'<p class="muted">При полном совпадении адреса и складских позиций накладная автоматически попадёт на склад DashBar.</p>':""}
+    ${s.manualReceipt?'<p class="muted">После сверки сохраните накладную. Приход подтверждается отдельно в реестре.</p>':S.venue.autoReceipt!==false?'<p class="muted">При полном совпадении адреса и складских позиций накладная автоматически попадёт на склад DashBar.</p>':""}
     </form>
     ${s.ocrText?`<details class="card"><summary>Исходный текст распознавания (для диагностики)</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;margin:0">${esc(s.ocrText)}</pre></details>`:""}`;
 }
 async function openOcr(item,state,mode){
   const xml=/\.xml$/i.test(item.name);
-  const result=await incomingRequest("/documents/"+item.id+(xml?"/edi":"/recognize"),{method:xml?"GET":"POST",timeout:xml?90000:260000});
+  const result=await incomingRequest("/documents/"+item.id+(xml?"/edi":"/recognize"),{method:xml?"GET":"POST",timeout:xml?90000:130000});
   if(S!==state||S.mode!==mode||sheet?.t!=="receivingsources")return "Откройте документ в очереди для проверки.";
-  sheet={t:"ocr",queueId:item.id,name:item.name,mode:result.mode,recognitionNote:result.recognitionNote||"",supplierInn:result.supplierInn||"",supplier:result.supplier||"",buyer:result.buyer||"",number:result.number||"",
+  sheet={t:"ocr",queueId:item.id,name:item.name,mode:result.mode,manualReceipt:item.source==="photos"||result.mode==="visual-ocr",recognitionNote:result.recognitionNote||"",supplierInn:result.supplierInn||"",supplier:result.supplier||"",buyer:result.buyer||"",number:result.number||"",
     date:result.date||"",deliveryAddress:result.deliveryAddress||"",total:result.total||"",documentWarning:result.documentWarning||"",detectedRows:result.rows?.length||0,rows:result.rows?.length?result.rows:[blankOcrRow()],
     preview:(result.preview||[]).filter(data=>/^[a-z0-9+/=]+$/i.test(data)),ocrText:result.ocrText||""};
   const draft=sheet;
-  if(S.venue.autoReceipt!==false&&draft.detectedRows&&draft.buyer&&draft.rows.every(row=>draft.mode==="edi-xml"||
+  if(!draft.manualReceipt&&S.venue.autoReceipt!==false&&draft.detectedRows&&draft.buyer&&draft.rows.every(row=>draft.mode==="edi-xml"||
       (draft.mode==="local-ocr"&&row.needsReview===false&&!row.calculatedGross&&!row.calculatedFields?.length))){
     try{
       const res=persistOcrDraft(draft,true);
@@ -452,7 +485,7 @@ function persistOcrDraft(draft,automaticOnly=false){
     const rows=[...sourceRows,{pos:"Итого",sum:String(total/100)}];
     let res;
     commitReceiving(()=>{
-      res=applyReceiving("invoice",{title:"Накладная · распознана и проверена",rows,metadata:[],automaticOnly,
+      res=applyReceiving("invoice",{title:"Накладная · распознана и проверена",rows,metadata:[],automaticOnly,manualReceipt:draft.manualReceipt,
         sourceDocumentId:draft.queueId,supplierInn:draft.supplierInn?.trim(),buyer:draft.buyer?.trim(),deliveryAddress:draft.deliveryAddress?.trim(),taxBasis:draft.documentWarning?"":"gross"},{name:draft.name});
       S.sec.receiving.docs={...S.sec.receiving.docs,invoice:{name:draft.name,res,local:true}};
     });
@@ -479,7 +512,7 @@ function confirmOcr(){
 function incomingQueue(){
   const items=incoming.queue.map(item=>`<div class="doc"><div><b>${esc(item.name)}</b><p class="muted">${esc(incomingLabels[item.source]||"Интеграция")}</p></div>
     <form class="row" data-f="importqueue" data-id="${esc(item.id)}">${scanImage.test(item.name)?'<input type="hidden" name="kind" value="invoice">':intakeKind}<button class="btn s" ${incoming.busy?"disabled":""}>${scanImage.test(item.name)?"Распознать":"Открыть"}</button></form>
-    <button class="link" data-a="sourcefile" data-id="${esc(item.id)}">Скачать оригинал</button>
+    <button class="link" data-a="sourcefile" data-id="${esc(item.id)}">${item.source==="photos"?"Скачать собранный PDF":"Скачать оригинал"}</button>
     <button class="link" data-a="skipqueue" data-id="${esc(item.id)}" ${incoming.busy?"disabled":""}>Убрать из очереди</button></div>`).join("")||
     (incoming.connected&&!incoming.nextCursor?`<p class="muted">Очередь пуста.</p>`:"");
   return items+(incoming.nextCursor?`<button class="btn s" data-a="queuemore" ${incoming.busy?"disabled":""}>Показать следующие документы</button>`:"");
@@ -520,6 +553,13 @@ function receivingSources(){
       <label class="field">Источник<select class="in" name="source"><option value="edi">ЭДО</option><option value="docsinbox">DocsInBox</option></select></label>
       <label class="field">Файлы выгрузки<input class="in" type="file" name="exports" multiple accept=".xml,.csv,.xlsx,.xls,.tsv,.pdf" required></label>
       <button class="btn s">Добавить в очередь</button></form></details>
+  <details class="card"><summary>Фото накладной с телефона</summary>
+    <form class="col" data-f="queuephotos">
+      <label class="field">Страница 1<input type="file" name="page1" accept="image/jpeg,image/png,image/webp" required></label>
+      <label class="field">Страница 2<input type="file" name="page2" accept="image/jpeg,image/png,image/webp"></label>
+      <label class="field">Страница 3<input type="file" name="page3" accept="image/jpeg,image/png,image/webp"></label>
+      <button class="btn s">Добавить страницы в очередь</button>
+    </form></details>
   <details class="card"><summary>iikoCloud</summary>
     <p class="muted">Проверка доступа к организациям.</p>
     <form class="col" data-f="configureintake" data-source="iiko">
@@ -663,6 +703,17 @@ function submitIncoming(form){
       form.reset();
       await refreshIncoming();
       return "Очередь подключена.";
+    }
+    if(form.dataset.f==="queuephotos"){
+      const pages=["page1","page2","page3"].map(name=>data.get(name));
+      if(!pages[0]?.size||(!pages[1]?.size&&pages[2]?.size))throw new Error("Выберите страницы подряд, начиная с первой.");
+      const files=pages.filter(file=>file?.size);
+      const sizes=files.map(file=>file.size);
+      if(sizes.reduce((sum,size)=>sum+size,0)>20*1024*1024)throw new Error("Фотографии должны занимать не более 20 МБ вместе.");
+      const uploaded=await incomingRequest("/photos?sizes="+sizes.join(","),{method:"POST",file:new Blob(files)});
+      await refreshIncoming();
+      form.reset();
+      return uploaded.accepted?"Страницы собраны в одну накладную. Откройте её в очереди.":"Эти страницы уже были загружены.";
     }
     if(form.dataset.f==="queuedexports"){
       const files=data.getAll("exports").filter(file=>file.size);

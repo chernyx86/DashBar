@@ -49,3 +49,31 @@ class InvoiceVisionTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(needs_visual(current))
         current["documentWarning"] = "ТТН"
         self.assertFalse(needs_visual(current))
+
+    async def test_gemini_reads_both_pages(self):
+        from invoice_vision import read_gemini_invoice
+
+        def respond(request):
+            self.assertEqual(request.headers["x-goog-api-key"], "test")
+            self.assertTrue(request.url.path.endswith("/models/test:generateContent"))
+            payload = json.loads(request.content)
+            self.assertEqual([p["inlineData"]["data"] for p in payload["contents"][0]["parts"][1:]],
+                             ["first", "second"])
+            self.assertEqual(payload["generationConfig"]["responseMimeType"], "application/json")
+            return httpx.Response(200, json={"candidates": [{
+                "finishReason": "STOP", "content": {"parts": [{"text": json.dumps(invoice())}]},
+            }]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            result = await read_gemini_invoice(client, "test", "test", ["first", "second"])
+        self.assertEqual(result["total"], "110.00")
+        self.assertTrue(result["rows"][0]["needsReview"])
+
+    def test_provider_disagreement_stays_visible(self):
+        from invoice_vision import select_visual_draft
+
+        first, second = invoice(), invoice()
+        second["deliveryAddress"] = "Вторая точка"
+        result = select_visual_draft(None, [first, second])
+        self.assertIn("по-разному", result["recognitionNote"])
+        self.assertEqual(result["deliveryAddress"], first["deliveryAddress"])

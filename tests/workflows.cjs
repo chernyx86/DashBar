@@ -825,6 +825,19 @@ served={...autoResult,number:"DISABLED"};autoReceiptTest.run('S.venue.autoReceip
 await autoReceiptTest.run('openOcr({id:208,name:"invoice.xml"},S,S.mode)');assert.equal(autoReceiptTest.run('sheet.t'),"ocr");
 assert.equal(autoReceiptTest.run('S.data.receipts.length'),1);
 console.log("PASS: automatic receipt for exact venue/catalogue/verified totals; duplicate, wrong venue, new item, old date, incorrect total, review and disabled mode blocked");
+const visionPilot=test({mode:"own",step:"app",tab:"receiving",venue:{name:"Пилот"},data:{
+  prices:{"Сироп тест 1 л":{supplier:"Поставщик",unit:"л",price:300},
+          "Позиция чужого поставщика":{supplier:"Другой",unit:"шт",price:10}}
+}});
+assert.equal(visionPilot.run('invoiceStockUnit({pos:"Пиво тестовое 0,5 л",qty:12,unit:"бут"})'),"шт");
+assert.equal(visionPilot.run('invoiceQuantityIn({pos:"Пиво тестовое 0,5 л",qty:12,unit:"бут"},"шт")'),12);
+assert.equal(visionPilot.run('invoiceStockUnit({pos:"Сироп тест 0,5 л",qty:12,unit:"бут"})'),"л");
+assert.equal(visionPilot.run('invoiceQuantityIn({pos:"Сироп тест 0,5 л",qty:12,unit:"бут"},"л")'),6);
+assert.equal(visionPilot.run('invoiceQuantityIn({pos:"Сироп без фасовки",qty:12,unit:"бут"},"л")'),null);
+assert.equal(visionPilot.run('catalogSuggestions({supplier:"Поставщик"},{pos:""})[0].name'),"Сироп тест 1 л");
+assert.equal(visionPilot.run('catalogSuggestions({supplier:"Поставщик"},{pos:""}).length'),1);
+assert.throws(()=>visionPilot.run('prepareReceipt({manualReceipt:true},true)'),/Подтвердите приход/);
+console.log("PASS: pilot units, vendor-specific suggestions and manual receipt");
 const renamedStock=test({mode:"own",step:"app",tab:"stock",venue:{name:"Тест",stockName:"Старое название"},sec:{stock:{docs:{rest:{res:{snapshot:{date:"2026-10-01",warehouse:"Старое название"}}}}}},data:{stock:{Тоник:{qty:10,unit:"шт"}},receipts:[{date:"2026-10-04",warehouse:"Старое название",rows:[{pos:"Тоник",qty:2,unit:"шт"}]}]}});
 const renamedBook=xlsx.utils.book_new();
 xlsx.utils.book_append_sheet(renamedBook,xlsx.utils.aoa_to_sheet([["Остатки на складах"],["На 03.10.2026"],["Название товара","Ед. изм.","Напитки","Бар новый","Кухня","Итого"],["Тоник","шт",7,12,99,118]]),"Остатки");

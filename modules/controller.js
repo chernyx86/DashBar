@@ -425,7 +425,7 @@ app.addEventListener("submit",ev=>{
   ev.preventDefault();
   if(ev.target.dataset.f==="confirmocr")return confirmOcr();
   if(ev.target.dataset.f==="mapinvoice")return saveInvoiceMapping(ev.target);
-  if(["directintake","connectintake","configureintake","importqueue","queuedexports"].includes(ev.target.dataset.f))return submitIncoming(ev.target);
+  if(["directintake","connectintake","configureintake","importqueue","queuedexports","queuephotos"].includes(ev.target.dataset.f))return submitIncoming(ev.target);
   if(ev.target.dataset.f==="chat"){const el=document.getElementById("chat-in");const v=el.value.trim();if(v&&!chatBusy){draft="";sendChat(v,ev.target.elements?.external?.checked===true);}}
 });
 function importBackup(file){

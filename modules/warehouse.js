@@ -41,6 +41,7 @@ function effectiveStock(asOf=""){
   return stock;
 }
 function prepareReceipt(invoice,automatic=false){
+    if(automatic&&invoice.manualReceipt)throw new Error("Подтвердите приход в реестре накладных.");
     if(!invoice||isDemo())throw new Error("Приход доступен только для своего бара.");
     if(invoice.receiptAt||invoice.status==="проведена"||S.data.receipts.some(record=>record.invoiceId===invoice.id))
       throw new Error("Накладная уже проведена. Остаток сохранён без изменений.");
@@ -70,7 +71,7 @@ function prepareReceipt(invoice,automatic=false){
       if(!key||!unit||!Number.isFinite(qty)||qty<=0)throw new Error(`«${row.pos}»: проверьте количество и единицу.`);
       if(index.has(key)&&!existing)throw new Error(`«${row.pos}»: название неоднозначно. Сверьте позицию на складе.`);
       if(automatic&&!existing)throw new Error(`«${row.pos}»: сопоставьте с существующей складской позицией.`);
-      const targetUnit=existing?.unit||match?.unit||invoicePack(row)?.baseUnit||unit;
+      const targetUnit=existing?.unit||match?.unit||invoiceStockUnit(row)||unit;
       if(match&&existing&&receiveUnit(match.unit)!==existing.unit)throw new Error(`«${row.pos}»: единица складской позиции изменилась. Сопоставьте заново.`);
       const converted=invoiceQuantityIn(row,targetUnit);
       if(converted===null||!Number.isFinite(converted)||converted<=0)throw new Error(`«${row.pos}»: не удалось пересчитать количество в ${targetUnit}. Сверьте фасовку.`);

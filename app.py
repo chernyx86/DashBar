@@ -12,6 +12,7 @@ import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import date
 from pathlib import Path
+from time import monotonic
 from typing import Literal
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -20,11 +21,13 @@ from cryptography.fernet import Fernet
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from edi import EdiError, parse_edi
-from invoice_vision import VisionError, needs_visual, read_visual_invoice, visual_pages
-from ocr import IMAGE_FORMATS, RecognitionError, recognize
+from invoice_vision import (VisionError, needs_visual, read_gemini_invoice,
+                            read_visual_invoice, select_visual_draft, visual_pages)
+from ocr import IMAGE_FORMATS, MAX_PIXELS, RecognitionError, recognize
 
 HTML = Path(__file__).with_name("index.html")
 FORMATS = {".pdf", ".xlsx", ".xls", ".csv", ".tsv", ".txt", ".xml"} | IMAGE_FORMATS
@@ -409,6 +412,9 @@ async def synchronize(app, source=None):
             config = app.state.store.setting(name)
             if not config:
                 continue
+            if name == "drive" and app.state.drive_folder_lock and config["folder"] != app.state.drive_folder_lock:
+                app.state.status[name] = "Папка не относится к настроенному заведению. Подключите его папку."
+                continue
             try:
                 status = await worker(app.state.store, app.state.client, config)
             except RemoteError as error:
@@ -431,6 +437,10 @@ async def lifespan(app):
     app.state.ai_key = os.getenv("BM_AI_OPENAI_KEY", "").strip()
     app.state.ai_model = os.getenv("BM_AI_OPENAI_MODEL", "").strip()
     app.state.vision_model = os.getenv("BM_INVOICE_VISION_MODEL", "").strip()
+    app.state.vision_openai_key = os.getenv("BM_INVOICE_OPENAI_KEY", "").strip() or app.state.ai_key
+    app.state.vision_gemini_key = os.getenv("BM_INVOICE_GEMINI_KEY", "").strip()
+    app.state.vision_gemini_model = os.getenv("BM_INVOICE_GEMINI_MODEL", "").strip()
+    app.state.drive_folder_lock = os.getenv("BM_DRIVE_FOLDER_LOCK", "").strip()
     app.state.store = Store(os.getenv("BM_DB", "data/intake.sqlite3"), Fernet(os.environ["BM_ENCRYPTION_KEY"]))
     app.state.status, app.state.lock = {}, asyncio.Lock()
     app.state.ocr_lock = asyncio.Lock()
@@ -542,6 +552,8 @@ def configure_drive(request: Request, values: DriveConfig):
         folder, key = parse_drive_folder(values.link)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
+    if request.app.state.drive_folder_lock and folder != request.app.state.drive_folder_lock:
+        raise HTTPException(422, "Эта папка не относится к настроенному заведению.")
     request.app.state.store.set_setting("drive", {"folder": folder, "resource": key,
         "since": values.since.isoformat() if values.since else "", "recursive": values.recursive, "bar_only": values.bar_only}, audit=True)
     return {"ok": True}
@@ -638,21 +650,43 @@ async def recognize_document(request: Request, ident: int):
         store = request.app.state.store
         name, data = await asyncio.to_thread(store.download, ident)
         state = request.app.state
+        providers = [
+            (name, read, key, model)
+            for name, read, key, model in (
+                ("openai", read_visual_invoice, state.vision_openai_key, state.vision_model),
+                ("gemini", read_gemini_invoice, state.vision_gemini_key, state.vision_gemini_model),
+            ) if key and model
+        ]
+        deadline = monotonic() + 120
         result, local_error = None, None
         try:
-            result = await asyncio.to_thread(recognize, name, data)
+            result = await asyncio.to_thread(recognize, name, data, budget_seconds=60 if providers else 120)
         except RecognitionError as error:
             local_error = error
-        if state.ai_key and state.vision_model and needs_visual(result):
+        if providers and needs_visual(result) and deadline - monotonic() > 5:
             try:
-                angles = (result or {}).get("pageAngles", ())
-                pages = await asyncio.to_thread(visual_pages, name, data, angles)
-                await asyncio.to_thread(store.record_audit, "invoice_vision_requested", "openai")
-                result = await read_visual_invoice(state.client, state.ai_key, state.vision_model, pages)
-            except (RecognitionError, VisionError) as error:
-                if result is None:
-                    raise HTTPException(422, str(error)) from error
-                result["recognitionNote"] = str(error)
+                async with asyncio.timeout(deadline - monotonic()):
+                    angles = (result or {}).get("pageAngles", ())
+                    pages = await asyncio.to_thread(visual_pages, name, data, angles)
+                    async def call_provider(provider):
+                        label, read, key, model = provider
+                        await asyncio.to_thread(store.record_audit, "invoice_vision_requested", label)
+                        try:
+                            async with asyncio.timeout(max(.1, deadline - monotonic() - 1)):
+                                return await read(state.client, key, model, pages,
+                                                  timeout=max(.1, deadline - monotonic() - 1))
+                        except (VisionError, TimeoutError):
+                            return None
+
+                    drafts = [draft for draft in await asyncio.gather(
+                        *(call_provider(provider) for provider in providers)) if draft]
+                if drafts:
+                    result = select_visual_draft(result, drafts)
+                elif result:
+                    result["recognitionNote"] = "Внешнее распознавание не подтвердило черновик. Проверьте локальный результат."
+            except (RecognitionError, TimeoutError):
+                if result:
+                    result["recognitionNote"] = "Внешнее распознавание не завершилось вовремя. Проверьте локальный результат."
         if result is None:
             raise HTTPException(422, str(local_error)) from local_error
         return Response(content=json.dumps(result, ensure_ascii=False),
@@ -672,6 +706,49 @@ async def bounded_body(request: Request):
         if len(data) > MAX_BYTES:
             raise HTTPException(413, "Файл превышает лимит 20 МБ.")
     return bytes(data)
+
+
+def photos_as_pdf(data, sizes):
+    images = []
+    offset = 0
+    try:
+        for size in sizes:
+            with Image.open(io.BytesIO(data[offset:offset + size])) as source:
+                if source.format not in {"JPEG", "PNG", "WEBP"} or source.width * source.height > MAX_PIXELS:
+                    raise ValueError("Нужны фото JPEG, PNG или WebP до 30 мегапикселей.")
+                image = ImageOps.exif_transpose(source).convert("RGB")
+                image.thumbnail((3200, 3200), Image.Resampling.LANCZOS)
+                images.append(image)
+            offset += size
+        with io.BytesIO() as buffer:
+            images[0].save(buffer, "PDF", save_all=True, append_images=images[1:],
+                           quality=92, creationDate=None, modDate=None)
+            return buffer.getvalue()
+    except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as error:
+        raise ValueError("Не удалось открыть одну из страниц. Выберите оригинальные фото ещё раз.") from error
+    finally:
+        for image in images:
+            image.close()
+
+
+@app.post("/api/intake/photos", dependencies=[Depends(operator)])
+async def queue_photos(request: Request, sizes: str = Query(max_length=32)):
+    if not re.fullmatch(r"[1-9]\d{0,7}(?:,[1-9]\d{0,7}){0,2}", sizes):
+        raise HTTPException(422, "Выберите от одного до трёх фото одной накладной.")
+    lengths = [int(size) for size in sizes.split(",")]
+    if sum(lengths) > MAX_BYTES:
+        raise HTTPException(413, "Фотографии должны занимать не более 20 МБ вместе.")
+    data = await bounded_body(request)
+    if len(data) != sum(lengths):
+        raise HTTPException(422, "Одна из страниц загружена не полностью.")
+    try:
+        document = await asyncio.to_thread(photos_as_pdf, data, lengths)
+        digest = hashlib.sha256(sizes.encode() + b"\0" + data).hexdigest()
+        accepted = await asyncio.to_thread(request.app.state.store.put, "photos", digest,
+                                           "Накладная с телефона.pdf", document)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    return {"accepted": accepted}
 
 
 @app.post("/api/intake/incoming")
