@@ -316,11 +316,10 @@ def printed_table(image, reader, deadline, transport=False, previous_rows=()):
             if not name_candidates:
                 continue
             name = max(name_candidates,key=lambda j: edges[j+1]-edges[j])
-            if unit_index != q-1:
-                for j in name_candidates:
-                    if 'наимен' in heading(j):
-                        name=j
-                        break
+            headers = [j for j in name_candidates if edges[j+1]-edges[j] >= 55
+                       and re.search(r'аименован\w*\s+товар', heading(j))]
+            if len(headers) == 1:
+                name = headers[0]
             selected = dict(pos=name,unit=unit_index,qty=q,netPrice=q+1,netSum=q+2,vat=q+5,gross=q+6)
         result, total = [], ''
         for top,bottom in bands[index+1:]:
@@ -360,6 +359,17 @@ def printed_table(image, reader, deadline, transport=False, previous_rows=()):
                 if not item:
                     break
             row = {key:read_field(key) for key in ('pos','unit')}
+            # A sloping grid may place the first line of the product
+            # above a detected horizontal rule and the total caption below it.
+            if re.search(r'\bк\s+оплате\b', row['pos'], re.I) and not transport:
+                j = selected['pos']
+                height = bottom - top
+                cell = crop(next_edges[j], max(y, top - height // 3),
+                            next_edges[j+1], bottom - height // 4)
+                alternative = reader.read(cell, single=False).strip(' |_')
+                if (re.search(r'[А-Яа-яЁёA-Za-z]{3}', alternative)
+                        and not re.search(r'оплате|наименован', alternative, re.I)):
+                    row['pos'] = alternative
             row['pos'] = normalize_bottle_pack(row['pos'])
             readings = {key:read_field(key) for key in selected if key not in row}
             if not transport and unit_index+1<q:
@@ -400,7 +410,8 @@ def printed_table(image, reader, deadline, transport=False, previous_rows=()):
             if not transport:
                 j = selected['unit']-1
                 code = reader.read(text_line(crop(next_edges[j],top,next_edges[j+1],bottom)),True)
-                row['unit'] = UNIT_CODES.get(code,row['unit'])
+                literal = re.sub(r'[\s.|"«»]+', '', row['unit']).casefold()
+                row['unit'] = literal if literal in UNIT_CODES.values() else UNIT_CODES.get(code,row['unit'])
             if not any(row.values()):
                 break
             for field in ('netPrice','netSum','vat'):
