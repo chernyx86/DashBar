@@ -1389,6 +1389,39 @@ def delivery_address(image,words):
     return unique[0] if len(unique)==1 else ''
 
 
+def wrapped_company_name(text, label):
+    """Read the printed organisation name across wrapped header lines."""
+    tagged = re.compile(rf"\b{label}\s*:", re.I)
+    boundary = re.compile(r"\b(?:адрес|статус|инн|кпп|грузоотправитель|грузополучатель|покупатель)\b", re.I)
+    prefix = re.compile(r"^\s*(ООО|АО|ПАО|общество)\b", re.I)
+    opening = re.compile(r'[«"“„]')
+    closing = re.compile(r'[»"”]')
+    lines = text.splitlines()
+    candidates = set()
+    for i, line in enumerate(lines):
+        tag = tagged.search(line)
+        if not tag:
+            continue
+        block = ' '.join([line[tag.end():], *lines[i+1:i+3]])
+        ending = boundary.search(block, 1)
+        if ending:
+            block = block[:ending.start()]
+        company = prefix.search(block)
+        quote = opening.search(block)
+        if not company or not quote or quote.start() < company.end():
+            continue
+        tail = block[quote.end():]
+        stop = closing.search(tail)
+        if not stop and not ending:
+            continue
+        name = (tail[:stop.start()] if stop else tail).strip(' ,.;')
+        if not re.fullmatch(r"[А-Яа-яЁёA-Za-z0-9][А-Яа-яЁёA-Za-z0-9 .&–-]{1,95}", name):
+            continue
+        kind = company[1].upper()
+        candidates.add(f"{'ООО' if kind == 'ОБЩЕСТВО' else kind} {name}")
+    return candidates.pop() if len(candidates) == 1 else ""
+
+
 def wrapped_delivery_address(text):
     """Recover a street and building in a wrapped, labelled consignee block."""
     lines = text.splitlines()
@@ -1484,14 +1517,104 @@ def explicit_issue_date(text, invoice_number, transport):
     return dates.pop() if len(dates)==1 else ''
 
 
+def footer_amounts(text):
+    """Read printed amounts with cents, including grouped thousands."""
+    return {Decimal(value.replace(" ", "").replace(",", "."))
+            for value in re.findall(r"(?<![\d.,])(?:\d{1,3}(?: \d{3})+|\d+)[,.]\d{2}(?!\d)",
+                                    text.replace("\u00a0", " ").replace("\u202f", " "))}
+
+
+def recover_document_total(rows, footer, scratch, deadline, options):
+    """Confirm line sums against a separate reading of the printed footer."""
+    image, words = footer
+    lines = [(y, " ".join(value for _, value in sorted(line)))
+             for y, line in bucket_lines(words)]
+    label = re.compile(r"(?:[вb]?[сc]его|итого)\s*(?:к\s*)?[оo]плат", re.I)
+    signature = re.compile(r"руководител|документ\s+составлен|главн\S*\s+бух", re.I)
+    try:
+        # A missing gross may enter the comparison only when both tax
+        # and net are independently available for that line.
+        expected = sum((Decimal(row["gross"]) if row.get("gross")
+                        else Decimal(row.get("netSum", "")) + Decimal(row.get("vat", ""))
+                        for row in rows), Decimal(0))
+    except InvalidOperation:
+        return ""
+    if not rows or expected <= 0:
+        return ""
+    signatures = [y for y, line in lines if signature.search(line)]
+    if not signatures:
+        return ""
+    end = signatures[0]
+    start = end - image.height * .055
+    for y, line in lines:
+        if start <= y < end and (label.search(line) or re.match(r"^\s*=", line)):
+            if expected in footer_amounts(line):
+                return format(expected, ".2f")
+    if deadline - monotonic() < 7:
+        return ""
+    # Dense rule lines can obscure the caption and decimal marks in a
+    # page-wide read. Re-read only the amount area above the signatures.
+    for left, top, right, bottom in (
+            (.42, start, 1, end),
+            (.55, end - image.height * .016, .87, end + image.height * .014)):
+        region = ImageOps.grayscale(image).crop(
+            (round(image.width * left), max(0, round(top)),
+             round(image.width * right), min(image.height, round(bottom))))
+        region = ImageOps.autocontrast(region)
+        region.thumbnail((2100, 320), Image.Resampling.LANCZOS)
+        read = grid_text(region, scratch, deadline, options, 'text', 'rus+eng', psm=11)
+        if expected in footer_amounts(read):
+            return format(expected, ".2f")
+    return ""
+
+
+def trailing_printed_total(rows):
+    """Recognize a total band whose borders made it look like a product row."""
+    if len(rows) < 3:
+        return ""
+    row = rows[-1]
+    if any(row.get(field) for field in ("pos", "qty", "netPrice")) or row.get("unit", "") not in ("", "—", "-"):
+        return ""
+    try:
+        gross = Decimal(row.get("gross", ""))
+        if gross > 0 and Decimal(row.get("netSum", "")) + Decimal(row.get("vat", "")) == gross:
+            return format(gross, ".2f")
+    except InvalidOperation:
+        pass
+    return ""
+
+
+def reconcile_printed_total_band(rows, total):
+    """Resolve at most one conflicting gross amount against a printed total."""
+    if not total or any(not row.get("gross") or not row.get("pos") for row in rows):
+        return False
+    difference = Decimal(total) - sum((Decimal(row["gross"]) for row in rows), Decimal(0))
+    if not difference:
+        return True
+    candidates = []
+    for row in rows:
+        try:
+            net, vat = Decimal(row.get("netSum", "")), Decimal(row.get("vat", ""))
+            if net >= 0 and vat >= 0 and net + vat - Decimal(row["gross"]) == difference:
+                candidates.append((row, net + vat))
+        except InvalidOperation:
+            continue
+    if len(candidates) != 1:
+        return False
+    row, gross = candidates[0]
+    row.update(gross=format(gross, ".2f"), calculatedGross=True, needsReview=True)
+    return True
+
+
 def complete_gross_amounts(rows, total):
     """Offer a calculated amount only when independently read totals agree."""
     candidates = []
     try:
         for row in rows:
-            gross = Decimal(row["netSum"]) + Decimal(row["vat"])
-            if row["gross"] and gross != Decimal(row["gross"]):
-                return
+            if row.get("gross"):
+                candidates.append(Decimal(row["gross"]))
+                continue
+            gross = Decimal(row.get("netSum", "")) + Decimal(row.get("vat", ""))
             candidates.append(gross)
         if sum(candidates) != Decimal(total):
             return
@@ -1549,7 +1672,7 @@ def recognize(name, data, *, budget_seconds=120):
         pages = source_pages(folder,name,data)
         all_rows, all_text, previews, page_angles = [], [], [], []
         address_needs_review = False
-        fields, total, angle = {}, "", None
+        fields, total, angle, footer = {}, "", None, None
         for index, page in enumerate(pages,1):
             image, words, combined, angle = scan_page(read_image(page),folder/"work.png",deadline,options,angle)
             page_angles.append(angle)
@@ -1646,6 +1769,13 @@ def recognize(name, data, *, budget_seconds=120):
                         fields.update(printed)
                     except OSError:
                         pass
+                for field, role in (('supplier', 'продавец'), ('buyer', 'покупатель')):
+                    value = wrapped_company_name(combined, role)
+                    prior = fields.get(field, '')
+                    # Prefer a complete quoted name only over a missing or
+                    # broken value, preserving coordinate reads that look sound.
+                    if value and (not prior or sum(len(word) <= 1 for word in prior.split()[1:]) >= 2):
+                        fields[field] = value
                 issue_date = explicit_issue_date(combined, fields.get('number'), transport)
                 if issue_date:
                     fields['date'] = issue_date
@@ -1659,6 +1789,8 @@ def recognize(name, data, *, budget_seconds=120):
             if len(all_rows)+len(rows)>MAX_ROWS:
                 raise RecognitionError("В документе слишком много строк для одного предпросмотра.")
             all_rows.extend(rows)
+            if rows:
+                footer = image.copy(), words
             if page_total:
                 total = page_total
             all_text.append(combined[:7000])
@@ -1669,8 +1801,18 @@ def recognize(name, data, *, budget_seconds=120):
         if address_needs_review:
             for row in all_rows:
                 row['needsReview'] = True
-        complete_gross_amounts(all_rows,total)
-        total=validate_document_total(all_rows,total)
+        complete_gross_amounts(all_rows, total)
+        total = validate_document_total(all_rows, total)
+        if not total:
+            candidate = trailing_printed_total(all_rows)
+            if candidate and reconcile_printed_total_band(all_rows[:-1], candidate):
+                all_rows.pop()
+                total = candidate
+        if footer and not total:
+            recovered = recover_document_total(all_rows, footer, folder/"footer.png", deadline, options)
+            if recovered:
+                complete_gross_amounts(all_rows, recovered)
+                total = validate_document_total(all_rows, recovered)
         text="\n\n".join(all_text)
         warning=""
         if re.search(r'товарно\s*[-–—]?\s*транспортная\s+накладная',text,re.I):

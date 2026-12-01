@@ -10,6 +10,49 @@ from PIL import Image, ImageDraw, ImageFont
 
 from ocr import recognize, expanded_grid, transport_grid, split_quantity_grid, extract_expanded_rows, tesseract_options, reconcile_package_quantity, resolve_grid_document, resolve_grid_core, valid_inn, invoice_fields, delivery_address, validate_document_total, item_rows_before_signature, bottle_pack_reading
 
+from ocr import (complete_gross_amounts, recover_document_total, reconcile_printed_total_band,
+                 trailing_printed_total, wrapped_company_name)
+
+
+class FooterRecoveryTest(unittest.TestCase):
+    def test_footer_requires_a_separate_printed_match(self):
+        image = Image.new("L", (1000, 1000), 255)
+        signatures = [(450, 455, 8, "Руководитель")]
+        words = [(300, 436, 8, "Всего"), (340, 436, 8, "к"),
+                 (380, 436, 8, "оплате"), (630, 436, 8, "1"),
+                 (660, 436, 8, "234,50"), *signatures]
+        rows = [{"gross": "1000.00"}, {"gross": "", "netSum": "200", "vat": "34.50"}]
+        with TemporaryDirectory() as directory:
+            scratch = Path(directory) / "footer.png"
+            self.assertEqual(recover_document_total(rows, (image, words), scratch, monotonic(), []), "1234.50")
+            self.assertEqual(recover_document_total(rows, (image, words[:-1]), scratch, monotonic(), []), "")
+            different = [{"gross": "1234.51"}]
+            self.assertEqual(recover_document_total(different, (image, words), scratch, monotonic(), []), "")
+        complete_gross_amounts(rows, "1234.50")
+        self.assertEqual(rows[1]["gross"], "234.50")
+        self.assertTrue(rows[1]["calculatedGross"])
+
+    def test_trailing_total_band_is_not_a_product_and_only_unique_correction_survives(self):
+        rows = [{"pos": "Вино", "gross": "50", "netSum": "49", "vat": "11"},
+                {"pos": "Джин", "gross": "100", "netSum": "80", "vat": "20"}]
+        band = {"pos": "", "unit": "—", "qty": "", "netPrice": "",
+                "netSum": "129", "vat": "31", "gross": "160"}
+        self.assertEqual(trailing_printed_total([*rows, band]), "160.00")
+        self.assertEqual(trailing_printed_total([*rows, dict(band, qty="1")]), "")
+        ambiguous = [rows[0].copy(), dict(rows[1], netSum="89", vat="21")]
+        self.assertFalse(reconcile_printed_total_band(ambiguous, "160"))
+        self.assertTrue(reconcile_printed_total_band(rows, "160"))
+        self.assertEqual(rows[0]["gross"], "60.00")
+        self.assertTrue(rows[0]["needsReview"])
+
+    def test_wrapped_supplier_name_does_not_use_buyer_or_address(self):
+        text = ('Продавец: Общество с ограниченной ответственн,\n'
+                'юстью "Поставщик Север-Юг\n Статус С) Адрес: Москва\n'
+                'Покупатель: ООО «Тест Бар» Инн 123')
+        self.assertEqual(wrapped_company_name(text, "продавец"), "ООО Поставщик Север-Юг")
+        self.assertEqual(wrapped_company_name(text, "покупатель"), "ООО Тест Бар")
+        self.assertEqual(wrapped_company_name("Продавец: ООО «Граница не видна", "продавец"), "")
+
 
 class ExpandedGridTest(unittest.TestCase):
     def test_signature_block_is_not_a_product(self):
