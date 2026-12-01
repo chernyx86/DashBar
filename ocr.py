@@ -1808,11 +1808,14 @@ def recognize(name, data, *, budget_seconds=120):
             if candidate and reconcile_printed_total_band(all_rows[:-1], candidate):
                 all_rows.pop()
                 total = candidate
-        if footer and not total:
-            recovered = recover_document_total(all_rows, footer, folder/"footer.png", deadline, options)
-            if recovered:
-                complete_gross_amounts(all_rows, recovered)
-                total = validate_document_total(all_rows, recovered)
+            elif footer:
+                recovered = recover_document_total(all_rows, footer, folder/"footer.png", deadline, options)
+                if recovered:
+                    complete_gross_amounts(all_rows, recovered)
+                    total = validate_document_total(all_rows, recovered)
+            if total:
+                for row in all_rows:
+                    row["needsReview"] = True
         text="\n\n".join(all_text)
         warning=""
         if re.search(r'товарно\s*[-–—]?\s*транспортная\s+накладная',text,re.I):
