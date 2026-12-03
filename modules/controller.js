@@ -35,7 +35,9 @@ function sheetHtml(){
         ${table(["Продажа","Что проверить"],c.issues)}</details>`:"";
       const sources=c?.recipeSources?.length?`<details><summary>Использованные ТТК · ${c.recipeSources.length}</summary>
         ${table(["Продажа","Порций","Источник ТТК"],c.recipeSources)}</details>`:"";
-      body=c?table(c.cols,c.rows)+(c.note?`<p class="muted">${esc(c.note)}</p>`:"")+issues+sources:`<div class="res">Пока нет данных. ${esc(NEED[s.k]||"Загрузите документы.")}</div><button class="btn s" data-a="tab" data-t="${secForReport(s.k)}" style="align-self:flex-start">Перейти к загрузке</button>`;
+      body=c?table(c.cols,c.rows)+(c.note?`<p class="muted">${esc(c.note)}</p>`:"")+issues+sources+
+        (c.rows?.length?`<button class="btn s" data-a="reportexport" data-k="${esc(s.k)}" style="align-self:flex-start">Скачать CSV</button>`:""):
+        `<div class="res">Пока нет данных. ${esc(NEED[s.k]||"Загрузите документы.")}</div><button class="btn s" data-a="tab" data-t="${secForReport(s.k)}" style="align-self:flex-start">Перейти к загрузке</button>`;
     }
     b=`<div class="between"><h2>${def[1]}</h2><span class="badge">${isDemo()?"Пример":"по вашим данным"}</span></div><p>${h[1]}</p>${body}${close}`;
   }
@@ -311,6 +313,13 @@ const A={
    sheet=null;render(false,false);toast("Инвентаризация сохранена");
  },
  export:()=>{if(isDemo())return toast("Откройте свой бар, чтобы сохранить копию.");download("dashbar-"+todayISO()+".json",JSON.stringify(S,null,2),"application/json");toast("Копия скачана");},
+ reportexport:d=>{
+   if(isDemo())return toast("Откройте свой бар, чтобы скачать отчёт.");
+   const report=computeReport(d.k), content=reportCsv(report);
+   if(!report?.rows?.length||!content)return toast("В отчёте нет строк для экспорта.");
+   download("dashbar-"+d.k+"-"+todayISO()+".csv",content,"text/csv;charset=utf-8");
+   toast("Отчёт скачан в CSV");
+ },
  eventnew:()=>{sheet={t:"event",rep:"none",date:days()[S.day].iso};render(true);},
  reportreminder:()=>{sheet={t:"event",title:"Выгрузить продажи и остатки из iiko",rep:"none",date:todayISO()};render(true);},
  evrep:d=>{sheet.title=document.getElementById("ev-title").value;sheet.date=document.getElementById("ev-date").value;sheet.rep=d.v;render(true);},

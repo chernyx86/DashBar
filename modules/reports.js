@@ -20,8 +20,15 @@ const REPORTS=[
  ["r_turn","Оборачиваемость запасов",["Категория","Дней"],[["Крепкий алкоголь","34"]]],
  ["r_purch","Закупки по поставщикам",["Поставщик","Сумма, ₽","Доля"],[["Алкоголь 1","412 000","58%"]]]
 ]]];
-const PREVIEW_REPORTS=new Set(["r_move","r_staff","r_menueng","r_bevcost","r_turn"]);
+const PREVIEW_REPORTS=new Set(["r_staff"]);
 function findReport(k){let r=null;REPORTS.forEach(g=>g[2].forEach(x=>{if(x[0]===k)r=x;}));return r;}
+function reportCsv(report){
+  if(!report?.cols||!Array.isArray(report.rows))return "";
+  const cell=value=>'"'+String(value??"").replace(/"/g,'""')+'"';
+  const lines=[report.cols,...report.rows].map(row=>row.map(cell).join(";"));
+  if(report.note)lines.push(["Примечание",report.note].map(cell).join(";"));
+  return "\uFEFF"+lines.join("\r\n");
+}
 const NEED={r_inv:"Нужна инвентаризация: «Склад» → «Инвентаризация и сличительная ведомость».",
  r_rest:"Нужны остатки и продажи: «Склад» → «Остатки», «Отчёты» → «Продажи».",
  r_move:"Нужны накладные, продажи и инвентаризация.",
@@ -41,6 +48,7 @@ function secForReport(k){return k==="r_reg"||k==="r_pricectl"||k==="r_pricedyn"?
 function computeReport(key){
   const P=S.data.prices;
   const sales=barSalesRows(), stock=effectiveStock(), inv=S.data.counts, invoices=S.data.invoices;
+  if(key==="r_move")return inventoryMovementReport(stock);
   if(key==="r_variance")return inventoryNormReport(stock);
   if(key==="r_inv"){
     const c=inv[0]; if(!c) return null;
@@ -60,6 +68,15 @@ function computeReport(key){
       return [pos,qty,use>0?fmt(num(item.qty)/use,0):"—"];
     });
     return rows.length?{cols:["Позиция","Остаток","Дней"],rows:rows.slice(0,40),note:usage.note}:null;
+  }
+  if(key==="r_turn"){
+    const usage=stockUsage(stock);
+    const rows=Object.entries(stock).map(([pos,item])=>{
+      const use=dailyUse(pos,item.unit,usage);
+      return use>0?{pos,qty:num(item.qty),days:num(item.qty)/use,unit:item.unit||""}:null;
+    }).filter(Boolean).sort((a,b)=>a.days-b.days).slice(0,40)
+      .map(row=>[row.pos,fmt(row.qty,4)+(row.unit?" "+row.unit:""),fmt(row.days,1)+" дн."]);
+    return rows.length?{cols:["Позиция","Остаток","Оборачиваемость"],rows,note:usage.note}:null;
   }
   if(key==="r_reg"){
     return invoices.length?{cols:["Дата","Поставщик","Позиций","Сумма","Статус"],rows:invoices.slice().sort((a,b)=>b.date.localeCompare(a.date)).slice(0,40).map(i=>[i.date?ruDate(i.date):"—",i.supplier||"—",String(i.rows.length),exactMoney(i.sum),invoiceReceiptStatus(i)])}:null;
@@ -110,6 +127,36 @@ function computeReport(key){
     const total=Object.values(by).reduce((a,b)=>a+b.s,0);
     return {cols:["Категория","Выручка","Доля"],rows:Object.keys(by).sort((a,b)=>by[b].s-by[a].s).map(k=>[k,money(by[k].s),total?pct(by[k].s/total*100):"—"]),note:`Всего ${money(total)} за загруженный период.`};
   }
+  if(key==="r_bevcost"){
+    const analysis=menuCostAnalysis(), byCategory=new Map();
+    for(const item of analysis.items){
+      const category=byCategory.get(item.category)||{revenue:0,cost:0,portions:0};
+      category.revenue+=item.revenue;category.cost+=item.cost;category.portions+=item.portions;
+      byCategory.set(item.category,category);
+    }
+    const rows=[...byCategory.entries()].map(([category,data])=>[
+      category,exactMoney(data.cost),exactMoney(data.revenue),data.revenue>0?pct(data.cost/data.revenue*100):"—",fmt(data.portions,0)
+    ]).sort((a,b)=>readNumber(b[1])-readNumber(a[1]));
+    const coverage=analysis.totalRevenue>0?`${exactMoney(analysis.coveredRevenue)} из ${exactMoney(analysis.totalRevenue)} выручки (${pct(analysis.coverage*100)}) покрыто проверенными ТТК и ценами.`:"Нет выручки для расчёта.";
+    const excluded=analysis.excluded.length?` Не рассчитано позиций: ${analysis.excluded.length}; откройте «Меню-инжиниринг» для причин.`:"";
+    return {cols:["Категория","Себестоимость","Выручка с подтверждённой ТТК","Beverage cost","Продано, порций"],rows,
+      note:`Расчёт по текущей матрице цен и загруженным ТТК. ${coverage}${excluded}`};
+  }
+  if(key==="r_menueng"){
+    const analysis=menuCostAnalysis(), items=analysis.items.filter(item=>item.portions>0&&item.revenue>=0);
+    const totalPortions=items.reduce((sum,item)=>sum+item.portions,0);
+    const avgPopularity=items.length?totalPortions/items.length:0;
+    const avgMargin=totalPortions?items.reduce((sum,item)=>sum+item.revenue-item.cost,0)/totalPortions:0;
+    const rows=items.map(item=>{
+      const margin=item.portions?(item.revenue-item.cost)/item.portions:0;
+      const popular=item.portions>=avgPopularity*.7, profitable=margin>=avgMargin;
+      const group=popular?(profitable?"Звезда":"Рабочая лошадка"):(profitable?"Загадка":"Аутсайдер");
+      return [item.name,fmt(item.portions,0),exactMoney(item.revenue),exactMoney(margin),group];
+    }).sort((a,b)=>readNumber(b[2])-readNumber(a[2]));
+    const excluded=analysis.excluded.length?` Исключено позиций без полной связки продажи → ТТК → матрица: ${analysis.excluded.length}.`:"";
+    return {cols:["Позиция","Продано, порций","Выручка","Маржа на порцию","Группа"],rows:rows.slice(0,60),
+      note:rows.length?`Порог популярности — 70% от средней продажи на позицию; порог маржи — средняя маржа на порцию. Себестоимость оценена по текущей матрице цен.${excluded}`:"Для анализа нужны продажи с количеством, рабочие ТТК и цены на все ингредиенты."};
+  }
   if(key==="r_abc"){
     const byPosition=new Map();
     for(const row of sales)byPosition.set(row.pos,(byPosition.get(row.pos)||0)+num(row.sum));
@@ -145,7 +192,8 @@ function vReports(){
      if(!isDemo()&&PREVIEW_REPORTS.has(r[0]))
        return `<div class="li"><div><b>${r[1]}</b><span class="muted">В разработке</span></div></div>`;
      const report=isDemo()?null:computeReport(r[0]);
-     const ok=isDemo()||!!(r[0]==="r_variance"?report?.rows.length:report);
+     const needsRows=["r_move","r_variance","r_bevcost","r_menueng"].includes(r[0]);
+     const ok=isDemo()||!!(needsRows?report?.rows.length:report);
      const status=isDemo()?"":ok?"Данные есть":r[0]==="r_variance"?"Проверьте документы для сверки":"Нужны документы";
      return `<button class="li report-row" data-a="report" data-k="${r[0]}"><span><b>${r[1]}</b>${status?`<small class="muted">${status}</small>`:""}</span><span class="row-arrow" aria-hidden="true">›</span></button>`;
    }).join("")}</div></div>`).join("");

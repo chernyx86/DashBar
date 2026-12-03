@@ -578,8 +578,9 @@ assert.equal(chain.state().draft.rows["Jim Beam"],"0");
 appClick(chain,"close");
 appClick(chain,"tab",{t:"reports"});
 assert.match(chain.body(),/<button class="li report-row" data-a="report" data-k="r_variance">/);
-assert.match(chain.body(),/Себестоимость продаж<\/b><span class="muted">В разработке/);
-assert.doesNotMatch(chain.body(),/data-a="report" data-k="r_(bevcost|turn)"/);
+assert.match(chain.body(),/data-a="report" data-k="r_bevcost"/);
+assert.match(chain.body(),/data-a="report" data-k="r_menueng"/);
+assert.match(chain.body(),/data-a="report" data-k="r_turn"/);
 assert.equal(chain.run('JSON.stringify(computeReport("r_abc").rows)'), '[["A","1","87,5%"],["B","1","12,5%"],["C","0","0%"]]');
 appClick(chain,"tab",{t:"ai"});
 const messageCount=chain.state().chat.length;
@@ -590,6 +591,44 @@ appClick(chain,"tab",{t:"reports"});
 appClick(chain,"report",{k:"r_variance"});
 assert.match(chain.body(),/Проверить продажи/);
 console.log("PASS: manager navigation, optional section questions, one refresh/decision/export entry, failure recovery, dark theme, draft and report");
+const costReports=test({mode:"own",step:"app",tab:"reports",data:{
+  prices:{"Водка":{"price":1000,"unit":"л","supplier":"Поставщик"},"Лимон":{"price":200,"unit":"кг","supplier":"Поставщик"}},
+  ttk:[{name:"Негрони",sheet:"Классика",rows:[{pos:"Водка",qty:.03,unit:"л",sourceLine:1},{pos:"Лимон",qty:.01,unit:"кг",sourceLine:2}],outputs:[]}],
+  sales:[{pos:"Негрони",qty:2,qtyKnown:true,unit:"порция",sum:1000,category:"Коктейли",src:"reports.sales"},
+    {pos:"Без ТТК",qty:1,qtyKnown:true,unit:"порция",sum:200,category:"Коктейли",src:"reports.sales"}]
+}});
+const bev=JSON.parse(costReports.run('JSON.stringify(computeReport("r_bevcost"))'));
+assert.equal(bev.rows[0][1],"64 ₽");
+assert.equal(bev.rows[0][2],"1\u00a0000 ₽");
+assert.equal(bev.rows[0][3],"6,4%");
+assert.match(bev.note,/83,3%/);
+assert.match(bev.note,/Не рассчитано позиций: 1/);
+const menu=JSON.parse(costReports.run('JSON.stringify(computeReport("r_menueng"))'));
+assert.equal(menu.rows[0][0],"Негрони");
+assert.equal(menu.rows[0][4],"Звезда");
+assert.match(menu.note,/Исключено позиций.*1/);
+costReports.run('A.report({k:"r_bevcost"})');
+assert.match(costReports.body(),/по текущей матрице цен/);
+assert.match(costReports.body(),/data-a="reportexport"/);
+const reportCsv=costReports.run('reportCsv({cols:["Позиция","Комментарий"],rows:[["Лимон; кг",\'цена "старая"\']],note:"Сверка"})');
+assert.ok(reportCsv.startsWith("\uFEFF"));
+assert.match(reportCsv,/"Лимон; кг";"цена ""старая"""/);
+assert.match(reportCsv,/"Примечание";"Сверка"/);
+console.log("PASS: beverage cost and menu analysis use matched sales, confirmed recipe units and price coverage");
+const movement=test({mode:"own",step:"app",tab:"reports",venue:{name:"Сверка",stockName:"Бар"},data:{
+  stock:{"Сироп":{"qty":10,"unit":"л"}},
+  counts:[
+    {date:"2026-10-01",warehouse:"Бар",rows:[{pos:"Сироп",fact:10,unit:"л"}]},
+    {date:"2026-10-03",warehouse:"Бар",rows:[{pos:"Сироп",fact:10,unit:"л"}]}
+  ],
+  receipts:[{date:"2026-10-02",warehouse:"Бар",rows:[{pos:"Сироп",qty:3,unit:"л"}]}],
+  sales:[{pos:"Сироп",qty:2,qtyKnown:true,unit:"л",sum:100,category:"Сиропы",src:"reports.sales"}]
+}});
+movement.run('S.sec.reports.docs.sales={name:"Продажи.csv",res:{usagePeriod:{start:"2026-10-02",end:"2026-10-03"}}};S.sec.stock.docs.rest={res:{snapshot:{date:"2026-10-03",warehouse:"Бар"}}}');
+const move=JSON.parse(movement.run('JSON.stringify(computeReport("r_move"))'));
+assert.deepEqual(move.rows[0],["Сироп","10 л","3 л","2 л","10 л","-1 л"]);
+assert.match(move.note,/Перемещения и списания из учётной системы не включены/);
+console.log("PASS: stock movement reconciles dated counts, posted receipts and matched consumption");
 const russian=test({mode:"own",step:"app",tab:"ai",ans:{system:"iiko"},data:{
   stock:{"Джин":{qty:-0.2,unit:"л"},"Лайм":{qty:0,unit:"кг"}},ttk:[{name:"Сироп",rows:[]}]
 }});
