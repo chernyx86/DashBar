@@ -117,9 +117,14 @@ function stockReceiptsBlock(){
   const recent=S.data.receipts.slice(-10).reverse();
   return `<div class="sec"><h2>Приходы в DashBar</h2><p class="muted">Проведено: ${S.data.receipts.length}. ${baseDate?"На остаток влияют приходные движения позже "+ruDate(baseDate)+". ":""}Изменения отражаются в локальном складе.</p>
     ${table(["Дата","Склад","Строк"],recent.map(entry=>[ruDate(entry.date),entry.warehouse,String(entry.rows.length)]))}
-    <details class="card"><summary>Текущие остатки с приходами</summary>${table(["Позиция","Количество","Объём / вес","Цена ед. учёта","Стоимость"],stockEntries().map(([name,item])=>[name,fmt(item.qty,4)+" "+item.unit,
-      item.physicalUnit?fmt(item.physicalQty,4)+" "+item.physicalUnit:"—",Number.isFinite(item.receiptValue)&&item.physicalQty>0?exactMoney(item.receiptValue/item.physicalQty)+"/"+item.physicalUnit:"—",Number.isFinite(item.receiptValue)?exactMoney(item.receiptValue):"—"]))}
-      <p class="muted">Стоимость показана только для остатков, полностью сформированных известными приходами DashBar. Для учётных остатков без себестоимости — прочерк.</p></details></div>`;
+    </div>`;
+}
+function stockBalancesBlock(entries){
+  return `<div class="sec"><details class="card"><summary>Все остатки склада · ${entries.length} позиций</summary>
+    ${entries.length?table(["Позиция","Количество","Объём / вес","Цена ед. учёта","Стоимость"],entries.map(([name,item])=>[name,fmt(item.qty,4)+" "+item.unit,
+      item.physicalUnit?fmt(item.physicalQty,4)+" "+item.physicalUnit:"—",Number.isFinite(item.receiptValue)&&item.physicalQty>0?exactMoney(item.receiptValue/item.physicalQty)+"/"+item.physicalUnit:"—",Number.isFinite(item.receiptValue)?exactMoney(item.receiptValue):"—"])):`<p class="muted">Остатков пока нет. Загрузите остатки бара или проведите накладную.</p>`}
+    ${entries.length?`<p class="muted">Стоимость показана только для остатков, полностью сформированных известными приходами DashBar.</p>`:""}
+  </details></div>`;
 }
 function inventoryTotals(count){
   if(count.unpriced==null)return `сохранённая оценка: недостачи ${money(count.short)}, излишки ${money(count.over)}`;
@@ -148,9 +153,11 @@ function vStock(){
   <div class="sec"><div class="row"><h2>Заканчивается</h2>${q("stockdays")}</div><div class="list">${DEMO.low.map(r=>`<div class="li"><div><b>${r[0]}</b><span class="muted">остаток ${r[1]}</span></div><span class="val">${r[2]}</span></div>`).join("")}</div></div>
   ${orderBlock()}
   <div class="sec"><div class="row"><h2>Инвентаризация</h2>${q("inventory")}</div><div class="card"><p class="muted">В примере ввод только демонстрационный. В своём баре он работает полностью.</p><button class="btn" data-a="count">Посмотреть ввод</button></div></div>${secFindings("stock")}`;
-  const workStarted=stockEntries().length||S.data.counts.length||S.draft;
+  const balances=stockEntries();
+  const workStarted=balances.length||S.data.counts.length||S.draft;
   const documents=setup("stock");
-  return `${workStarted?"":documents}
+  return `${stockBalancesBlock(balances)}
+  ${workStarted?"":documents}
   <div class="sec" id="stock-count"><div class="between"><div class="row"><h2>Инвентаризация</h2>${q("inventory")}</div><button class="btn s p" data-a="count">${S.draft?"Продолжить ввод":"Начать ввод"}</button></div>
    ${S.data.counts.length?`<div class="list">${S.data.counts.slice(0,5).map(c=>`<div class="li"><div><b>${ruDate(c.date)}</b><span class="muted">${c.rows.length} позиций · ${inventoryTotals(c)}</span>${countSources(c)}</div><span class="val n">${possibleResort(c)?"возможна пересортица":"—"}</span></div>`).join("")}</div>`:`<div class="card"><p class="muted">Инвентаризаций пока нет. Загрузите ведомость или начните ввод вручную.</p></div>`}</div>
   <div class="sec"><div class="row"><h2>Заканчивается</h2>${q("stockdays")}</div>${lowStockBlock()}</div>

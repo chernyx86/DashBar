@@ -370,7 +370,7 @@ function vReceiving(){
 }
 const incoming={driveLink:"",token:"",queue:[],nextCursor:null,notice:"",connected:false,assistantAvailable:false,busy:false};
 const scanImage=/\.(?:jpe?g|png|webp)$/i;
-const incomingLabels={drive:"Google Drive",sheets:"Google Таблицы",telegram:"Telegram",external:"Входящий API",edi:"ЭДО",docsinbox:"DocsInBox",photos:"Фото с телефона"};
+const incomingLabels={upload:"Локальный файл",drive:"Google Drive",sheets:"Google Таблицы",telegram:"Telegram",external:"Входящий API",edi:"ЭДО",docsinbox:"DocsInBox",photos:"Фото с телефона"};
 const intakeKind=`<select class="in" name="kind" aria-label="Тип документа"><option value="invoice">Накладная</option><option value="matrix">Матрица цен</option></select>`;
 const intakeOnServer=()=>!document.documentElement.hasAttribute?.("data-standalone")&&
   ["http:","https:"].includes(location.protocol);
@@ -550,6 +550,12 @@ function receivingSources(){
     <label class="field">Ключ оператора сервера<input class="in" type="password" name="token" autocomplete="off" required></label>
     <button class="btn s">${incoming.connected?"Переподключить очередь":"Подключить очередь"}</button></form>
   ${incoming.connected?'<div class="btns"><button class="btn s" data-a="syncintake">Обновить документы</button></div>':""}
+  ${incoming.connected?`<form class="col card" data-f="queuedexports">
+    <input type="hidden" name="source" value="upload">
+    <label class="field">Накладные с компьютера<input class="in" type="file" name="exports" multiple
+      accept=".pdf,.png,.jpg,.jpeg,.webp,.xml,.csv,.tsv,.txt,.xls,.xlsx" required></label>
+    <button class="btn s">Загрузить в очередь</button>
+  </form>`:""}
   <details class="card" id="drive-intake" ${incoming.driveLink?"open":""}><summary>Папка Google Drive</summary>
     <p class="muted">PDF и фото из папки появятся в очереди. Откройте документ для распознавания.</p>
     <form class="col" data-f="configureintake" data-source="drive">
@@ -600,9 +606,10 @@ function paintIncoming(message){
   const queue=document.getElementById("incoming-queue");
   if(queue)queue.innerHTML=incomingQueue();
 }
-async function incomingRequest(path,{method="GET",body,file,blob=false,timeout=90000}={}){
+async function incomingRequest(path,{method="GET",body,file,blob=false,timeout=90000,profileKey}={}){
   if(!intakeOnServer()||!incoming.token)throw new Error("Откройте сервер приёмки и подключите очередь ключом оператора.");
   const headers={Authorization:"Bearer "+incoming.token};
+  if(profileKey)headers["X-DashBar-Profile"]=profileKey;
   if(body)headers["Content-Type"]="application/json";
   if(file)headers["Content-Type"]="application/octet-stream";
   const response=await fetch("/api/intake"+path,{method,headers,body:file||(body?JSON.stringify(body):undefined),
@@ -723,6 +730,7 @@ function submitIncoming(form){
       incoming.connected=false;incoming.queue=[];incoming.nextCursor=null;
       form.reset();
       await refreshIncoming();
+      render(true);
       return "Очередь подключена.";
     }
     if(form.dataset.f==="queuephotos"){

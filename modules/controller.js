@@ -98,6 +98,13 @@ function sheetHtml(){
      <div class="field"><div class="between"><span>Данные</span>${q("backup")}</div>
       <div class="btns"><button class="btn s" data-a="export">Скачать копию</button><label class="btn s file">Загрузить копию<input type="file" accept="application/json,.json" data-import="1"></label></div>
       <span class="muted">Резервная копия — JSON со всеми данными прототипа.</span></div>
+     ${intakeOnServer()&&!isDemo()?`<div class="field"><b>Облачная копия профиля</b>
+      <p class="muted">Подключите очередь ключом оператора. После изменений сохраните копию. Ключ копии позволяет открыть её в другом браузере.</p>
+      <form class="col" data-f="cloudprofile">
+       <label class="field">Ключ облачной копии<input class="in" name="profileKey" autocomplete="off" value="${esc(cloudProfile.key)}" type="password"></label>
+       <div class="btns"><button class="btn s" name="action" value="save">Сохранить на сервере</button><button class="btn s" name="action" value="open">Открыть с сервера</button>
+       <button class="btn s" type="button" data-a="copycloudkey" ${cloudProfile.key?"":"disabled"}>Скопировать ключ копии</button></div>
+      </form></div>`:""}
      <div class="field">Точки<span class="muted">Заявлено: ${isDemo()?1:S.venue.points}. Подключена одна.</span></div>
      <div class="btns"><button class="btn" data-a="home">На экран выбора бара</button><button class="btn" data-a="reset">Сбросить прототип</button></div>${close}`;
   }
@@ -106,6 +113,7 @@ function sheetHtml(){
 }
 /* ================= Отрисовка ================= */
 const app=document.getElementById("app");
+const cloudProfile={key:"",revision:0,busy:false};
 function render(keep, persist=true){
   const m=document.getElementById("main"), y=keep&&m?m.scrollTop:0;
   const sh=app.querySelector(".sheet"), sy=keep&&sh?sh.scrollTop:0;
@@ -143,13 +151,17 @@ const A={
  settings:()=>{sheet={t:"settings"};render(true);},
  survey:()=>{sheet={t:"survey"};render(true);},
  /* FIX: очищаем демо-заказ при переходе */
- own:()=>{sheet=null;leaveDemo();S.mode="own";S.tab="today";S.step=started()?"app":"who";render();},
+ copycloudkey:async()=>{
+   try{await navigator.clipboard.writeText(cloudProfile.key);toast("Ключ скопирован");}
+   catch(e){toast("Не удалось скопировать ключ");}
+ },
+ own:()=>{sheet=null;leaveDemo();S.mode="own";S.tab="today";S.step=started()?"app":"who";applyInvoiceLink();render();},
  demo:()=>{sheet=null;ownState=S;S=blank();S.theme=ownState.theme;S.mode="demo";S.step="app";S.order=DEMO.order.map(r=>({pos:r[0],qty:r[1],unit:""}));render();},
  home:()=>{sheet=null;leaveDemo();S.step="start";render();},
  back:()=>{S.step={who:"start",venue:"who",three:"venue"}[S.step]||"start";render();},
  next:d=>{S.step=d.s;render();},
  tg:()=>{S.user.tg=!S.user.tg;render(true);},
- enter:()=>{S.step="app";S.tab="today";render();},
+ enter:()=>{S.step="app";S.tab="today";applyInvoiceLink();render();},
  pick:d=>{
    if(d.m){const a=getPath(d.n),i=a.indexOf(d.v);i<0?a.push(d.v):a.splice(i,1);}
    else{
@@ -330,7 +342,7 @@ const A={
    sheet=null;render();toast("Событие добавлено");
  },
  eventdel:d=>{S.cal=S.cal.filter(c=>c.id!==d.id);if(fst(d.id).status==="cal")delete S.st[d.id];render(true);},
- reset:()=>{if(!confirm("Сбросить все данные прототипа?"))return;if(ownState){A.home();return;}S=blank();sheet=null;try{localStorage.removeItem(KEY);localStorage.removeItem(OLD);}catch(e){}render();},
+ reset:()=>{if(!confirm("Сбросить все данные прототипа?"))return;if(ownState){A.home();return;}S=blank();sheet=null;cloudProfile.key="";cloudProfile.revision=0;try{localStorage.removeItem(KEY);localStorage.removeItem(OLD);}catch(e){}render();},
  sugg:d=>{
    const input=document.getElementById("chat-in");
    if(input){draft=d.v;input.value=d.v;input.focus?.();}
@@ -432,11 +444,56 @@ app.addEventListener("change",ev=>{
 });
 app.addEventListener("submit",ev=>{
   ev.preventDefault();
+  if(ev.target.dataset.f==="cloudprofile")return submitCloudProfile(ev.target,ev.submitter?.value);
   if(ev.target.dataset.f==="confirmocr")return confirmOcr(ev.submitter?.value==="receipt");
   if(ev.target.dataset.f==="mapinvoice")return saveInvoiceMapping(ev.target);
   if(["directintake","connectintake","configureintake","importqueue","queuedexports","queuephotos"].includes(ev.target.dataset.f))return submitIncoming(ev.target);
   if(ev.target.dataset.f==="chat"){const el=document.getElementById("chat-in");const v=el.value.trim();if(v&&!chatBusy){draft="";sendChat(v,ev.target.elements?.external?.checked===true);}}
 });
+function validatedBackup(v){
+  if(!v||typeof v!=="object"||!v.data||(v.v!=null&&v.v!==1&&v.v!==2))throw new Error("Это не резервная копия DashBar");
+  const candidate=merge(blank(),v.v===1?migrate(v):v);
+  if(candidate.mode==="demo")throw new Error("Для восстановления нужна копия своего бара.");
+  const defaults=blank();
+  const validShape=(value,example)=>Array.isArray(example)?Array.isArray(value):
+    example&&typeof example==="object"?value&&typeof value==="object"&&!Array.isArray(value)&&Object.keys(example).every(k=>validShape(value[k],example[k])):
+    example===null||typeof value===typeof example;
+  if(!validShape(candidate,defaults)||candidate.day<0||candidate.day>=7||!Number.isInteger(candidate.day)||
+     !["start","who","venue","three","app"].includes(candidate.step)||
+     candidate.data.invoices.some(i=>!i||typeof i.date!=="string"||!Array.isArray(i.rows)||i.rows.some(row=>!row||typeof row.pos!=="string"))||
+     candidate.data.counts.some(c=>!c||typeof c.date!=="string"||!Array.isArray(c.rows)||c.rows.some(r=>!r||typeof r.pos!=="string"))||
+     candidate.data.receipts.some(r=>!r||typeof r.date!=="string"||typeof r.warehouse!=="string"||
+       !Array.isArray(r.rows)||r.rows.some(row=>!row||typeof row.pos!=="string"||!Number.isFinite(row.qty))))throw new Error("Повреждена структура резервной копии");
+  return candidate;
+}
+async function submitCloudProfile(form,action){
+  if(cloudProfile.busy||!["save","open"].includes(action))return;
+  if(!incoming.connected)return toast("Сначала подключите очередь ключом оператора.");
+  if(S.mode!=="own"||isDemo())return toast("Откройте свой бар.");
+  const key=form.elements.profileKey.value.trim(), state=S;
+  if(key&&key!==cloudProfile.key&&action==="save")return toast("Сначала откройте копию по этому ключу.");
+  if(action==="open"&&(!key||!confirm("Открыть облачную копию вместо текущего профиля в браузере?")))return;
+  cloudProfile.busy=true;
+  try{
+    const updating=action==="save"&&key&&cloudProfile.revision;
+    const result=await incomingRequest("/cloud-profile"+(updating?"?revision="+cloudProfile.revision:""),{
+      method:action==="open"?"GET":updating?"PUT":"POST",
+      body:action==="save"?state:undefined,
+      profileKey:key
+    });
+    if(S!==state)return toast("Профиль сменился. Откройте настройки снова.");
+    if(action==="open"){
+      const candidate=validatedBackup(result.snapshot);
+      S=candidate;
+      if(!save()){S=state;throw new Error("Не удалось сохранить копию в браузере.");}
+    }
+    cloudProfile.key=result.key||key;
+    cloudProfile.revision=result.revision;
+    render(true);
+    toast(action==="open"?"Облачная копия открыта":"Копия сохранена на сервере. Сохраните её ключ.");
+  }catch(e){toast(e.message);}
+  finally{cloudProfile.busy=false;}
+}
 function importBackup(file){
   if(isDemo())return toast("Откройте свой бар, чтобы восстановить копию.");
   const profile=S;
@@ -445,20 +502,7 @@ function importBackup(file){
   r.onload=()=>{
     if(S!==profile||isDemo())return toast("Профиль изменился. Откройте копию ещё раз.");
     try{
-      const v=JSON.parse(r.result);
-      if(!v||typeof v!=="object"||!v.data||(v.v!=null&&v.v!==1&&v.v!==2))throw new Error("Это не резервная копия DashBar");
-      const candidate=merge(blank(),v.v===1?migrate(v):v);
-      if(candidate.mode==="demo")throw new Error("Для восстановления нужна копия своего бара.");
-      const defaults=blank();
-      const validShape=(value,example)=>Array.isArray(example)?Array.isArray(value):
-        example&&typeof example==="object"?value&&typeof value==="object"&&!Array.isArray(value)&&Object.keys(example).every(k=>validShape(value[k],example[k])):
-        example===null||typeof value===typeof example;
-      if(!validShape(candidate,defaults)||candidate.day<0||candidate.day>=7||!Number.isInteger(candidate.day)||
-         !["start","who","venue","three","app"].includes(candidate.step)||
-         candidate.data.invoices.some(i=>!i||typeof i.date!=="string"||!Array.isArray(i.rows)||i.rows.some(row=>!row||typeof row.pos!=="string"))||
-         candidate.data.counts.some(c=>!c||typeof c.date!=="string"||!Array.isArray(c.rows)||c.rows.some(r=>!r||typeof r.pos!=="string"))||
-         candidate.data.receipts.some(r=>!r||typeof r.date!=="string"||typeof r.warehouse!=="string"||
-           !Array.isArray(r.rows)||r.rows.some(row=>!row||typeof row.pos!=="string"||!Number.isFinite(row.qty))))throw new Error("Повреждена структура резервной копии");
+      const candidate=validatedBackup(JSON.parse(r.result));
       const previousSheet=sheet;
       try{
         S=candidate;sheet=null;render(false,false);
@@ -467,6 +511,7 @@ function importBackup(file){
           return toast("Копию не удалось сохранить в браузере. Прежние данные сохранены.");
         }
       }catch(error){S=profile;sheet=previousSheet;render(false,false);throw error;}
+      cloudProfile.key="";cloudProfile.revision=0;
       toast("Копия загружена");
     }catch(e){toast("Не удалось прочитать копию");}
   };

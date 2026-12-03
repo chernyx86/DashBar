@@ -11,6 +11,20 @@ jobs:
   regression:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: dashbar
+          POSTGRES_PASSWORD: synthetic-ci
+          POSTGRES_DB: dashbar_stress
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dashbar -d dashbar_stress"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,7 +36,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y tesseract-ocr poppler-utils fonts-dejavu-core
+          sudo apt-get install -y tesseract-ocr poppler-utils fonts-dejavu-core postgresql-client-16
           python -m pip install -r requirements.txt
           npm install --no-save --no-package-lock playwright
           npx playwright install --with-deps chromium
@@ -35,6 +49,25 @@ jobs:
           python tools/build_standalone.py DashBar-offline-ru.html
           DASHBAR_STANDALONE=DashBar-offline-ru.html node tests/workflows.cjs
           node tests/browser.cjs
+      - name: Concurrent HTTP stress and PostgreSQL migration
+        env:
+          DASHBAR_QA_POSTGRES_DSN: postgresql://dashbar:synthetic-ci@localhost:5432/dashbar_stress
+          PGHOST: localhost
+          PGUSER: dashbar
+          PGPASSWORD: synthetic-ci
+        run: |
+          env -u DASHBAR_QA_POSTGRES_DSN python tests/release_stress.py
+          python tests/release_stress.py
+          createdb dashbar_trial
+          psql -X -v ON_ERROR_STOP=1 -d dashbar_trial -f postgres-trial/01_schema.sql \
+            -f postgres-trial/02_smoke_test.sql -f postgres-trial/02_smoke_test.sql
+          createdb dashbar_restore
+          pg_dump --format=custom --file=queue.backup dashbar_stress
+          pg_restore --exit-on-error --single-transaction --dbname=dashbar_restore queue.backup
+          pg_dump --data-only --file=original.sql dashbar_stress
+          pg_dump --data-only --file=restored.sql dashbar_restore
+          diff -u <(sed -E '/^.(un)?restrict /d' original.sql) \
+                  <(sed -E '/^.(un)?restrict /d' restored.sql)
       - uses: actions/upload-artifact@v4
         with:
           name: DashBar-offline

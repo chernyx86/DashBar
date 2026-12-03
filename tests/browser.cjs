@@ -65,7 +65,7 @@ async function run() {
         const request = ctx.request;
         assert.ok((await request.post(live.url + "/api/intake/incoming?filename=" + encodeURIComponent(path.basename(fixture)),
           {headers:{Authorization:"Bearer " + live.push}, data:image})).ok());
-        await page.goto(live.url);
+        await page.goto(live.url + "/#invoices");
         await button(page,"Начать со своим баром").click();
         await button(page,"Дальше").click();
         await page.getByLabel("Название точки").fill("Тестовый бар");
@@ -73,6 +73,11 @@ async function run() {
         await button(page,"Инвентаризация и расхождения").click();
         await button(page,"iiko").click();
         await button(page,"Открыть приложение").click();
+        await page.getByLabel("Ключ оператора сервера").waitFor();
+        await button(page,"Закрыть").click();
+        await page.reload();
+        await page.getByLabel("Ключ оператора сервера").waitFor();
+        await button(page,"Закрыть").click();
         for(const tab of ["Сегодня","Склад","Техкарты","Отчёты","ИИ","Приёмка"])
           await page.getByRole("navigation").getByRole("button",{name:tab,exact:true}).click();
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
@@ -103,6 +108,8 @@ async function run() {
         await page.locator('[data-doc="rest"]').setInputFiles({name:"Остатки.csv",mimeType:"text/csv",
           buffer:Buffer.from("На дату: 20.11.2026\nПозиция;Остаток;Единица\nСироп;9;шт")});
         await expectText(page,"Остатки: 1 позиций.");
+        await page.getByText("Все остатки склада · 1 позиций",{exact:true}).click();
+        assert.match(await page.locator("details[open] table").innerText(),/Сироп\s+9 шт/);
         await button(page,"Начать ввод").click();
         assert.equal(await page.locator("#inv-date").getAttribute("type"),"date");
         await page.locator("#inv-date").fill("2099-12-31");

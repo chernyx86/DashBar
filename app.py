@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import date
@@ -17,12 +18,14 @@ from typing import Literal
 from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
+import psycopg
 from cryptography.fernet import Fernet
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from psycopg.rows import dict_row
 
 from edi import EdiError, parse_edi
 from invoice_vision import (VisionError, needs_visual, read_gemini_invoice,
@@ -51,55 +54,60 @@ class RemoteError(Exception):
 
 
 class Store:
+    schema = """
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY, value BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS documents (
+            id INTEGER PRIMARY KEY, digest TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL, source TEXT NOT NULL, data BLOB NOT NULL,
+            reviewed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS seen (
+            source TEXT NOT NULL, external_id TEXT NOT NULL,
+            PRIMARY KEY (source, external_id)
+        );
+        CREATE TABLE IF NOT EXISTS audit (
+            id INTEGER PRIMARY KEY, action TEXT NOT NULL, target TEXT NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
+        );
+    """
+
     def __init__(self, path, cipher):
         self.path, self.cipher = Path(path), cipher
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path.touch(mode=0o600, exist_ok=True)
         with closing(self.connect()) as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY, value BLOB NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS documents (
-                    id INTEGER PRIMARY KEY, digest TEXT UNIQUE NOT NULL,
-                    name TEXT NOT NULL, source TEXT NOT NULL, data BLOB NOT NULL,
-                    reviewed INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS seen (
-                    source TEXT NOT NULL, external_id TEXT NOT NULL,
-                    PRIMARY KEY (source, external_id)
-                );
-                CREATE TABLE IF NOT EXISTS audit (
-                    id INTEGER PRIMARY KEY, action TEXT NOT NULL, target TEXT NOT NULL,
-                    created_at TEXT DEFAULT CURRENT_TIMESTAMP NOT NULL
-                );
-            """)
+            db.executescript(self.schema)
 
     def connect(self):
         db = sqlite3.connect(self.path)
         db.row_factory = sqlite3.Row
         return db
 
+    def execute(self, db, statement, params):
+        return db.execute(statement, params)
+
     def record_audit(self, action, target):
         with closing(self.connect()) as db, db:
-            db.execute("INSERT INTO audit(action,target) VALUES (?,?)", (action, target))
+            self.execute(db, "INSERT INTO audit(action,target) VALUES (?,?)", (action, target))
 
     def setting(self, key, default=None):
         with closing(self.connect()) as db:
-            row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            row = self.execute(db, "SELECT value FROM settings WHERE key=?", (key,)).fetchone()
         return json.loads(self.cipher.decrypt(row["value"])) if row else default
 
     def set_setting(self, key, value, audit=False):
         with closing(self.connect()) as db, db:
-            db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
+            self.execute(db, "INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                        (key, self.cipher.encrypt(json.dumps(value).encode())))
             if audit:
-                db.execute("INSERT INTO audit(action,target) VALUES (?,?)", ("configure", key))
+                self.execute(db, "INSERT INTO audit(action,target) VALUES (?,?)", ("configure", key))
 
     def has_seen(self, source, external_id):
         with closing(self.connect()) as db:
-            return db.execute("SELECT 1 FROM seen WHERE source=? AND external_id=?",
+            return self.execute(db, "SELECT 1 FROM seen WHERE source=? AND external_id=?",
                               (source, external_id)).fetchone() is not None
 
     def put(self, source, external_id, name, data):
@@ -109,24 +117,23 @@ class Store:
         digest = hashlib.sha256(data).hexdigest()
         protected_name = self.cipher.encrypt(name.encode())
         with closing(self.connect()) as db, db:
-            if external_id and db.execute("SELECT 1 FROM seen WHERE source=? AND external_id=?",
-                                          (source, external_id)).fetchone():
+            if external_id and not self.execute(
+                db, "INSERT INTO seen VALUES (?,?) ON CONFLICT DO NOTHING", (source, external_id)
+            ).rowcount:
                 return False
-            inserted = db.execute(
-                "INSERT OR IGNORE INTO documents(digest,name,source,data) VALUES (?,?,?,?)",
+            inserted = self.execute(
+                db, "INSERT INTO documents(digest,name,source,data) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
                 (digest, protected_name, source, self.cipher.encrypt(data))
             ).rowcount > 0
-            if external_id:
-                db.execute("INSERT OR IGNORE INTO seen VALUES (?,?)", (source, external_id))
             if inserted:
-                db.execute("INSERT INTO audit(action,target) VALUES (?,?)", ("received", digest))
+                self.execute(db, "INSERT INTO audit(action,target) VALUES (?,?)", ("received", digest))
             return inserted
 
     def list(self, after_id=0):
         page_size = 250
         with closing(self.connect()) as db:
-            rows = db.execute(
-                """SELECT id,name,source,created_at FROM documents
+            rows = self.execute(
+                db, """SELECT id,name,source,created_at FROM documents
                    WHERE reviewed=0 AND id>? ORDER BY id LIMIT ?""",
                 (after_id, page_size + 1),
             ).fetchall()
@@ -136,16 +143,70 @@ class Store:
 
     def download(self, ident):
         with closing(self.connect()) as db:
-            row = db.execute("SELECT name,data FROM documents WHERE id=?", (ident,)).fetchone()
+            row = self.execute(db, "SELECT name,data FROM documents WHERE id=?", (ident,)).fetchone()
         if not row:
             raise HTTPException(404, "Файл не найден.")
         return self.cipher.decrypt(row["name"]).decode(), self.cipher.decrypt(row["data"])
 
     def reviewed(self, ident):
         with closing(self.connect()) as db, db:
-            changed = db.execute("UPDATE documents SET reviewed=1 WHERE id=? AND reviewed=0", (ident,)).rowcount
+            changed = self.execute(db, "UPDATE documents SET reviewed=1 WHERE id=? AND reviewed=0", (ident,)).rowcount
             if changed:
-                db.execute("INSERT INTO audit(action,target) VALUES (?,?)", ("reviewed", str(ident)))
+                self.execute(db, "INSERT INTO audit(action,target) VALUES (?,?)", ("reviewed", str(ident)))
+
+
+class PostgresStore(Store):
+    def __init__(self, dsn, cipher):
+        self.dsn, self.cipher = dsn, cipher
+        schema = (self.schema.replace("id INTEGER PRIMARY KEY", "id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY")
+                  .replace(" BLOB ", " BYTEA ")
+                  .replace("name TEXT NOT NULL", "name BYTEA NOT NULL")
+                  .replace("TEXT DEFAULT CURRENT_TIMESTAMP", "TEXT DEFAULT (CURRENT_TIMESTAMP::text)"))
+        with closing(self.connect()) as db, db:
+            db.execute(schema)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS cloud_profiles (
+                    key_hash bytea PRIMARY KEY,
+                    snapshot bytea NOT NULL,
+                    revision bigint NOT NULL DEFAULT 1
+                )
+            """)
+
+    def create_profile(self, data):
+        key = secrets.token_urlsafe(32)
+        with self.connect() as db:
+            db.execute("INSERT INTO cloud_profiles (key_hash, snapshot) VALUES (%s, %s)",
+                       (self.profile_hash(key), self.cipher.encrypt(data)))
+        return {"key": key, "revision": 1}
+
+    def read_profile(self, key):
+        with self.connect() as db:
+            row = db.execute("SELECT snapshot, revision FROM cloud_profiles WHERE key_hash=%s",
+                             (self.profile_hash(key),)).fetchone()
+        if not row:
+            raise HTTPException(404, "Облачный профиль не найден.")
+        return {"snapshot": json.loads(self.cipher.decrypt(row["snapshot"])), "revision": row["revision"]}
+
+    def update_profile(self, key, revision, data):
+        with self.connect() as db:
+            row = db.execute(
+                """UPDATE cloud_profiles SET snapshot=%s, revision=revision+1
+                   WHERE key_hash=%s AND revision=%s RETURNING revision""",
+                (self.cipher.encrypt(data), self.profile_hash(key), revision),
+            ).fetchone()
+        if not row:
+            raise HTTPException(409, "Копия изменилась или ключ неверен. Откройте актуальную копию.")
+        return {"revision": row["revision"]}
+
+    @staticmethod
+    def profile_hash(key):
+        return hashlib.sha256(key.encode()).digest()
+
+    def connect(self):
+        return psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=5)
+
+    def execute(self, db, statement, params):
+        return db.execute(statement.replace("?", "%s"), params)
 
 
 def clean_filename(name):
@@ -441,7 +502,10 @@ async def lifespan(app):
     app.state.vision_gemini_key = os.getenv("BM_INVOICE_GEMINI_KEY", "").strip()
     app.state.vision_gemini_model = os.getenv("BM_INVOICE_GEMINI_MODEL", "").strip()
     app.state.drive_folder_lock = os.getenv("BM_DRIVE_FOLDER_LOCK", "").strip()
-    app.state.store = Store(os.getenv("BM_DB", "data/intake.sqlite3"), Fernet(os.environ["BM_ENCRYPTION_KEY"]))
+    cipher = Fernet(os.environ["BM_ENCRYPTION_KEY"])
+    postgres_dsn = os.getenv("BM_POSTGRES_DSN")
+    app.state.store = (PostgresStore(postgres_dsn, cipher) if postgres_dsn else
+                       Store(os.getenv("BM_DB", "data/intake.sqlite3"), cipher))
     app.state.status, app.state.lock = {}, asyncio.Lock()
     app.state.ocr_lock = asyncio.Lock()
     async with httpx.AsyncClient(timeout=30) as client:
@@ -475,6 +539,16 @@ def operator(request: Request, authorization: str = Header(default="")):
 @app.get("/")
 def index():
     return FileResponse(HTML, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/healthz")
+def health(request: Request):
+    try:
+        with closing(request.app.state.store.connect()) as db:
+            db.execute("SELECT id FROM documents LIMIT 0")
+    except (sqlite3.Error, psycopg.Error) as error:
+        raise HTTPException(503, "Хранилище очереди недоступно.") from error
+    return {"status": "ok"}
 
 
 app.mount("/assets", StaticFiles(directory=HTML.parent / "assets"), name="assets")
@@ -621,10 +695,11 @@ def download(request: Request, ident: int):
 
 @app.post("/api/intake/exports", dependencies=[Depends(operator)])
 async def enqueue_export(request: Request, filename: str, source: str):
-    if source not in {"edi", "docsinbox"}:
-        raise HTTPException(422, "Выберите ЭДО или DocsInBox.")
+    if source not in {"upload", "edi", "docsinbox"}:
+        raise HTTPException(422, "Выберите локальный файл, ЭДО или DocsInBox.")
     try:
-        accepted = request.app.state.store.put(source, None, filename, await bounded_body(request))
+        data = await bounded_body(request)
+        accepted = await asyncio.to_thread(request.app.state.store.put, source, None, filename, data)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     return {"accepted": accepted}
@@ -751,6 +826,44 @@ async def queue_photos(request: Request, sizes: str = Query(max_length=32)):
     return {"accepted": accepted}
 
 
+def profile_store(request: Request):
+    store = request.app.state.store
+    if not isinstance(store, PostgresStore):
+        raise HTTPException(503, "Облачные копии доступны на пилоте PostgreSQL.")
+    return store
+
+
+async def profile_body(request: Request):
+    data = await bounded_body(request)
+    try:
+        profile = json.loads(data)
+        if (not isinstance(profile, dict) or profile.get("v") != 2
+                or profile.get("mode") != "own" or not isinstance(profile.get("data"), dict)):
+            raise ValueError
+    except (ValueError, RecursionError) as error:
+        raise HTTPException(422, "Нужна резервная копия своего бара версии 2.") from error
+    return data
+
+
+@app.post("/api/intake/cloud-profile", dependencies=[Depends(operator)])
+async def create_cloud_profile(request: Request, store=Depends(profile_store)):
+    data = await profile_body(request)
+    return await asyncio.to_thread(store.create_profile, data)
+
+
+@app.get("/api/intake/cloud-profile", dependencies=[Depends(operator)])
+def read_cloud_profile(store=Depends(profile_store), x_dashbar_profile: str = Header(min_length=43, max_length=43)):
+    return Response(json.dumps(store.read_profile(x_dashbar_profile), ensure_ascii=False),
+                    media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
+@app.put("/api/intake/cloud-profile", dependencies=[Depends(operator)])
+async def update_cloud_profile(request: Request, revision: int = Query(ge=1), store=Depends(profile_store),
+                               x_dashbar_profile: str = Header(min_length=43, max_length=43)):
+    data = await profile_body(request)
+    return await asyncio.to_thread(store.update_profile, x_dashbar_profile, revision, data)
+
+
 @app.post("/api/intake/incoming")
 async def incoming(request: Request, filename: str, source: str = "external",
                    authorization: str = Header(default="")):
@@ -759,7 +872,7 @@ async def incoming(request: Request, filename: str, source: str = "external",
         raise HTTPException(422, "Неверный источник файла.")
     data = await bounded_body(request)
     try:
-        accepted = request.app.state.store.put(source, None, filename, data)
+        accepted = await asyncio.to_thread(request.app.state.store.put, source, None, filename, data)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     return {"accepted": accepted}
