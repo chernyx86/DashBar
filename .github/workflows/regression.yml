@@ -36,7 +36,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y tesseract-ocr poppler-utils fonts-dejavu-core postgresql-client-16
+          sudo apt-get install -y tesseract-ocr poppler-utils fonts-dejavu-core
           python -m pip install -r requirements.txt
           npm install --no-save --no-package-lock playwright
           npx playwright install --with-deps chromium
@@ -52,15 +52,17 @@ jobs:
       - name: Concurrent HTTP stress and PostgreSQL migration
         env:
           DASHBAR_QA_POSTGRES_DSN: postgresql://dashbar:synthetic-ci@localhost:5432/dashbar_stress
-          PGHOST: localhost
-          PGUSER: dashbar
-          PGPASSWORD: synthetic-ci
+          PG_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           env -u DASHBAR_QA_POSTGRES_DSN python tests/release_stress.py
           python tests/release_stress.py
+          docker cp postgres-trial "$PG_CONTAINER:/tmp/dashbar-trial"
+          docker exec -i -e PGUSER=dashbar -e PGHOST=127.0.0.1 -e PGPASSWORD=synthetic-ci \
+            "$PG_CONTAINER" bash -se <<'POSTGRES_QA'
+          cd /tmp/dashbar-trial
           createdb dashbar_trial
-          psql -X -v ON_ERROR_STOP=1 -d dashbar_trial -f postgres-trial/01_schema.sql \
-            -f postgres-trial/02_smoke_test.sql -f postgres-trial/02_smoke_test.sql
+          psql -X -v ON_ERROR_STOP=1 -d dashbar_trial -f 01_schema.sql \
+            -f 02_smoke_test.sql -f 02_smoke_test.sql
           createdb dashbar_restore
           pg_dump --format=custom --file=queue.backup dashbar_stress
           pg_restore --exit-on-error --single-transaction --dbname=dashbar_restore queue.backup
@@ -68,6 +70,7 @@ jobs:
           pg_dump --data-only --file=restored.sql dashbar_restore
           diff -u <(sed -E '/^.(un)?restrict /d' original.sql) \
                   <(sed -E '/^.(un)?restrict /d' restored.sql)
+          POSTGRES_QA
       - uses: actions/upload-artifact@v4
         with:
           name: DashBar-offline
