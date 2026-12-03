@@ -1672,7 +1672,7 @@ def recognize(name, data, *, budget_seconds=120):
         pages = source_pages(folder,name,data)
         all_rows, all_text, previews, page_angles = [], [], [], []
         address_needs_review = False
-        fields, total, angle, footer = {}, "", None, None
+        fields, total, angle, footer, separate_total = {}, "", None, None, None
         for index, page in enumerate(pages,1):
             image, words, combined, angle = scan_page(read_image(page),folder/"work.png",deadline,options,angle)
             page_angles.append(angle)
@@ -1789,8 +1789,11 @@ def recognize(name, data, *, budget_seconds=120):
             if len(all_rows)+len(rows)>MAX_ROWS:
                 raise RecognitionError("В документе слишком много строк для одного предпросмотра.")
             all_rows.extend(rows)
-            if rows or (all_rows and PAYMENT_TOTAL_LABEL.search(combined)):
+            if rows:
                 footer = image.copy(), words
+                separate_total = None
+            elif all_rows and PAYMENT_TOTAL_LABEL.search(combined):
+                separate_total = image.copy(), words
             if page_total:
                 total = page_total
             all_text.append(combined[:7000])
@@ -1810,6 +1813,8 @@ def recognize(name, data, *, budget_seconds=120):
                 total = candidate
             elif footer:
                 recovered = recover_document_total(all_rows, footer, folder/"footer.png", deadline, options)
+                if not recovered and separate_total:
+                    recovered = recover_document_total(all_rows, separate_total, folder/"footer.png", deadline, options)
                 if recovered:
                     complete_gross_amounts(all_rows, recovered)
                     total = validate_document_total(all_rows, recovered)
