@@ -74,7 +74,10 @@ function prepareReceipt(invoice,automatic=false){
       const targetUnit=existing?.unit||match?.unit||invoiceStockUnit(row)||unit;
       if(match&&existing&&receiveUnit(match.unit)!==existing.unit)throw new Error(`«${row.pos}»: единица складской позиции изменилась. Сопоставьте заново.`);
       const converted=invoiceQuantityIn(row,targetUnit);
-      if(converted===null||!Number.isFinite(converted)||converted<=0)throw new Error(`«${row.pos}»: не удалось пересчитать количество в ${targetUnit}. Сверьте фасовку.`);
+      if(converted===null||!Number.isFinite(converted)||converted<=0){
+        const hint=targetUnit==="л"?" Проверьте объём по оригиналу. При проверке скана его можно указать отдельно.":" Сверьте фасовку.";
+        throw new Error(`Строка ${sourceLine+1}: не удалось пересчитать количество в ${targetUnit}.${hint}`);
+      }
       if(existing&&S.data.stock[existing.name]?.countDate>=date)
         throw new Error(`«${row.pos}»: приход может быть уже включён в пересчёт.`);
       if(automatic&&!from&&!S.data.stock[existing.name]?.countDate)

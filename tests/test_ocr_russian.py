@@ -258,3 +258,17 @@ class RussianInvoiceTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("pdfinfo") and shutil.which("pdftoppm"), "Требуется Poppler")
     def test_pdf_scan(self):
         self.check_invoice(self.sample(), "pdf", "PDF")
+
+    @unittest.skipUnless(shutil.which("pdfinfo") and shutil.which("pdftoppm"), "Требуется Poppler")
+    def test_pdf_payment_total_on_separate_page(self):
+        with self.sample() as first, Image.new("RGB", first.size, "white") as second, io.BytesIO() as data:
+            ImageDraw.Draw(first).rectangle((0, 705, 1600, 820), fill="white")
+            draw = ImageDraw.Draw(second)
+            font = ImageFont.truetype("DejaVuSans.ttf", 31)
+            draw.text((120, 765), "Всего к оплате", fill="black", font=font)
+            draw.text((1000, 765), "648,00", fill="black", font=font)
+            draw.text((120, 805), "Руководитель", fill="black", font=font)
+            first.save(data, format="PDF", resolution=150, save_all=True, append_images=[second])
+            result = recognize("separate-total.pdf", data.getvalue())
+        self.assertEqual(len(result["rows"]), 2)
+        self.assertEqual(result["total"], "648.00")

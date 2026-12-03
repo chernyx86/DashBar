@@ -63,9 +63,10 @@ function invoicePack(row){
     if(sizes[0].pack&&sizes[0].pack!==Number(reverse[0][1]))return null;
     sizes[0].pack=Number(reverse[0][1]);
   }
-  if(sizes.length>1)return null;
-  const size=sizes[0];
   const packed=["уп","кор","ящ"].includes(source), countable=["бут","шт","кег"].includes(source);
+  const confirmed=String(row.volumeLiters??"").trim()!==""&&countable;
+  if(sizes.length>1&&!confirmed)return null;
+  const size=confirmed?{amount:readNumber(row.volumeLiters),unit:"л",pack:null}:sizes[0];
   if(!packed&&!countable)return null;
   if(packed&&!size?.pack){
     if(size)return null;
@@ -368,20 +369,72 @@ function vReceiving(){
   ${matrixBlock()}
   ${secFindings("receiving")}`;
 }
-const incoming={driveLink:"",token:"",queue:[],nextCursor:null,notice:"",connected:false,assistantAvailable:false,busy:false};
+const incoming={driveLink:"",token:"",queue:[],nextCursor:null,notice:"",connected:false,assistantAvailable:false,busy:false,review:null};
 const scanImage=/\.(?:jpe?g|png|webp)$/i;
 const incomingLabels={upload:"Локальный файл",drive:"Google Drive",sheets:"Google Таблицы",telegram:"Telegram",external:"Входящий API",edi:"ЭДО",docsinbox:"DocsInBox",photos:"Фото с телефона"};
 const intakeKind=`<select class="in" name="kind" aria-label="Тип документа"><option value="invoice">Накладная</option><option value="matrix">Матрица цен</option></select>`;
 const intakeOnServer=()=>!document.documentElement.hasAttribute?.("data-standalone")&&
   ["http:","https:"].includes(location.protocol);
 function blankOcrRow(){return {pos:"",unit:"",qty:"",netPrice:"",netSum:"",vat:"",gross:"",needsReview:false};}
+function clearIncomingReview(){
+  if(incoming.review?.originalUrl)URL.revokeObjectURL(incoming.review.originalUrl);
+  incoming.review=null;
+}
+function ocrLineTotal(s){
+  return s.rows.reduce((sum,row)=>{
+    const raw=String(row.gross??"").trim(), amount=readNumber(raw), minor=cents(amount);
+    return raw&&Number.isSafeInteger(minor)&&minor>=0?sum+minor:NaN;
+  },0);
+}
+function ocrTotalSummary(s){
+  const total=ocrLineTotal(s), printed=readNumber(s.total), hasPrinted=String(s.total??"").trim();
+  if(!Number.isSafeInteger(total))return "Заполните суммы всех товарных строк для сверки.";
+  if(!hasPrinted)return `Сумма строк: ${exactMoney(total/100)}. Введите напечатанный итог из оригинала.`;
+  if(cents(printed)===total)return `Сумма строк: ${exactMoney(total/100)}. Итог сходится.`;
+  return `Сумма строк: ${exactMoney(total/100)}. Итог отличается. Проверьте строки и итог по оригиналу.`;
+}
+function renderOcrOriginal(review){
+  const width=review.zoom||100;
+  const url=review.originalUrl, isImage=scanImage.test(review.name);
+  const images=isImage&&url?[url]:(review.preview||[]).map(data=>"data:image/jpeg;base64,"+data);
+  const inline=images.length
+    ? `<div class="row receipt-zoom"><button class="btn s" type="button" data-a="ocrzoom" data-delta="-25" aria-label="Уменьшить масштаб">−</button>
+      <output id="ocr-zoom-value" aria-label="Текущий масштаб">${width}%</output>
+      <button class="btn s" type="button" data-a="ocrzoom" data-delta="25" aria-label="Увеличить масштаб">+</button></div>
+      <div class="receipt-pages">${images.map((src,i)=>`<img style="width:${width}%" src="${esc(src)}" alt="Страница ${i+1} накладной">`).join("")}</div>`
+    : "";
+  const open=url?`<a class="link" href="${esc(url)}" ${review.openOriginal?'target="_blank" rel="noopener"':`download="${esc(review.name)}"`}>${review.openOriginal?"Открыть оригинал в новой вкладке":"Скачать оригинал"}</a>`:"";
+  const message=!inline&&!open?(review.originalError?"Оригинал доступен для скачивания в очереди.":"Открываем оригинал…"):"";
+  return `<h3>Оригинал накладной</h3>${open}${message?`<p class="muted">${message}</p>`:""}${inline}`;
+}
+function paintOcrOriginal(review){
+  if(sheet!==review)return;
+  const region=document.getElementById("ocr-original");
+  if(region)region.innerHTML=renderOcrOriginal(review);
+}
+function changeOcrZoom(delta){
+  if(!["ocr","ocr-loading"].includes(sheet?.t))return;
+  sheet.zoom=Math.min(300,Math.max(100,(sheet.zoom||100)+delta));
+  const region=document.getElementById("ocr-original");
+  if(!region)return;
+  region.querySelectorAll(".receipt-pages img").forEach(image=>image.style.width=sheet.zoom+"%");
+  document.getElementById("ocr-zoom-value").textContent=sheet.zoom+"%";
+}
+async function loadOcrOriginal(review,original){
+  try{
+    const blob=original||await incomingRequest("/documents/"+review.queueId,{blob:true});
+    if(incoming.review!==review||S!==review.owner)return;
+    const ext=review.name.toLowerCase().split(".").at(-1);
+    const type={pdf:"application/pdf",jpg:"image/jpeg",jpeg:"image/jpeg",png:"image/png",webp:"image/webp"}[ext];
+    review.openOriginal=Boolean(type);
+    review.originalUrl=URL.createObjectURL(new Blob([blob],{type:type||"application/octet-stream"}));
+  }catch{review.originalError=true;}
+  paintOcrOriginal(review);
+}
 function ocrOverview(s){
   if(!s.detectedRows)return "";
   const total=readNumber(s.total);
-  const lineTotal=s.rows.reduce((sum,row)=>{
-    const amount=readNumber(row.gross);
-    return String(row.gross??"").trim()&&Number.isFinite(amount)?sum+cents(amount):NaN;
-  },0);
+  const lineTotal=ocrLineTotal(s);
   const verified=Number.isSafeInteger(lineTotal)&&Number.isFinite(total)&&lineTotal===cents(total);
   const label=s.documentWarning?"Сумма":"Сумма с НДС";
   return `<div class="tw" style="flex:none"><table id="ocr-overview">
@@ -401,22 +454,27 @@ function ocrOverview(s){
     </table></div>`;
 }
 function renderOcr(s){
+  const original=`<aside class="card receipt-original" id="ocr-original">${renderOcrOriginal(s)}</aside>`;
+  if(s.t==="ocr-loading")return `<h2>Открыть накладную</h2><p class="muted">${esc(s.name)}</p>
+    <div class="receipt-workspace">${original}<div class="col" role="status"><b>${/\.xml$/i.test(s.name)?"Читаем XML УПД…":"Распознаём накладную…"}</b>
+    <p>Пока сервер читает файл, можно открыть оригинал и сверить реквизиты.</p></div></div>`;
   const catalog=invoiceCatalog();
   const input=(label,key,value,index,required=true)=>`<label class="field">${label}<input class="in" data-ocr-key="${key}" ${index==null?"":`data-ocr-index="${index}"`}
-    ${["qty","netPrice","netSum","vat","gross","total"].includes(key)?'inputmode="decimal"':key==="date"?'type="date"':""} value="${esc(value)}" ${required?"required":""}></label>`;
+    ${["qty","netPrice","netSum","vat","gross","total","volumeLiters"].includes(key)?'inputmode="decimal"':key==="date"?'type="date"':""} value="${esc(value??"")}" ${required?"required":""}></label>`;
   const calculatedLabels={qty:"количество",netPrice:"цена",netSum:"сумма без НДС",vat:"НДС",gross:"сумма с НДС"};
   const pending=s.rows.filter(row=>row.needsReview||!row.pos||!row.unit||["qty","gross"].some(key=>row[key]==="" )).length;
-  const method=s.mode==="edi-xml"?"XML УПД разобран на сервере":s.mode==="visual-ocr"?"Визуальное распознавание на сервере":"OCR на сервере DashBar";
-  return `<h2>Проверить накладную</h2><p class="muted">${esc(s.name)} · ${method}</p>
+  const method=s.mode==="manual"?"Ручная проверка":s.mode==="edi-xml"?"XML УПД разобран на сервере":s.mode==="visual-ocr"?"Визуальное распознавание на сервере":"OCR на сервере DashBar";
+  const duration=s.elapsedSeconds==null?"":` · ${fmt(s.elapsedSeconds,1)} с`;
+  return `<h2>Проверить накладную</h2><p class="muted">${esc(s.name)} · ${method}${duration}</p>
+    <div class="receipt-workspace">${original}<div class="col receipt-fields">
     <p>Сверьте поставщика, покупателя, дату, фасовку, количество, цену, НДС и итог с оригиналом. Все поля можно исправить.</p>
     <p class="muted">${catalog.length?`Справочник бара: ${catalog.length} позиций. Выберите подходящее название, если оно предложено.`:"Загрузите остатки или инвентаризацию в разделе «Склад», чтобы получать подсказки по названиям товаров."}</p>
-    <div class="res" role="status"><b>Строк распознано: ${s.detectedRows}</b><span>${pending?`Нужно проверить: ${pending}.`:"Сверьте данные с оригиналом перед сохранением."}</span></div>
+    <div class="res" role="status"><b>Строк распознано: ${s.detectedRows}</b> <span>${pending?`Нужно проверить: ${pending}.`:"Сверьте данные с оригиналом перед сохранением."}</span></div>
     ${s.recognitionNote?`<p class="res">${esc(s.recognitionNote)}</p>`:""}
+    ${s.mode==="manual"?'<button class="btn s" type="button" data-a="ocrretry">Повторить распознавание</button>':""}
     ${s.documentWarning?`<p class="res">${esc(s.documentWarning)}</p>`:""}
     ${ocrOverview(s)}
     ${s.mode==="local-ocr"&&!s.detectedRows?'<p class="muted">Строки таблицы не распознаны. Сверьте документ по изображению или загрузите выгрузку ЭДО.</p>':""}
-    ${s.preview.length?`<details class="card"><summary>Изображение документа</summary>
-    ${s.preview.map((data,i)=>`<img style="width:100%;height:auto" src="data:image/jpeg;base64,${esc(data)}" alt="Страница ${i+1} накладной">`).join("")}</details>`:""}
     <form data-f="confirmocr" class="col">
     ${input("Поставщик","supplier",s.supplier)}
     ${input("ИНН поставщика (необязательно)","supplierInn",s.supplierInn||"",null,false)}
@@ -434,6 +492,7 @@ function renderOcr(s){
       ${input("Товар и фасовка","pos",row.pos,i)}
       <div id="ocr-catalog-${i}">${ocrCatalogHints(s,row,i,catalog)}</div>
       <div class="row">${input("Единица","unit",row.unit,i)}${input("Количество","qty",row.qty,i)}</div>
+      ${input("Объём одной бутылки или штуки, л","volumeLiters",row.volumeLiters,i,false)}
       ${input(s.documentWarning?"Сумма позиции":"Сумма с НДС","gross",row.gross,i)}
       <p class="res" id="ocr-summary-${i}">${esc(ocrRowSummary(row))}</p>
       <details><summary>Реквизиты для сверки НДС (если указаны)</summary>
@@ -441,26 +500,46 @@ function renderOcr(s){
       ${s.rows.length>1?`<button class="link" type="button" data-a="ocrdel" data-i="${i}">Убрать строку</button>`:""}
     </fieldset>`).join("")}
     <button class="btn s" type="button" data-a="ocradd" ${s.rows.length>=100?"disabled":""}>Добавить строку</button>
-    ${input(s.documentWarning?"Итог по документу":"Итог по документу с НДС","total",s.total)}
-    <p class="muted" role="status">${esc(s.error||"")}</p>
+    ${input(s.documentWarning?"Итог по документу":"Итог по документу с НДС","total",s.total,null,false)}
+    <p class="muted">Перенесите сумму из строки «Всего к оплате» или «Итого» в оригинале. Если её пока нельзя сверить, вернитесь к очереди и продолжите сверку позже в этой вкладке.</p>
+    <p id="ocr-total-summary" class="res" aria-live="polite">${esc(ocrTotalSummary(s))}</p>
+    <p id="ocr-form-error" class="muted" role="status">${esc(s.error||"")}</p>
     <button class="btn p" type="submit" value="receipt">Сохранить и оприходовать</button>
     <button class="btn s" type="submit" value="register">Сохранить в реестр</button>
     ${s.manualReceipt?'<p class="muted">Приход увеличивает остатки в DashBar. Из реестра приход можно подтвердить позже.</p>':S.venue.autoReceipt!==false?'<p class="muted">При полном совпадении адреса и складских позиций накладная автоматически попадёт на склад DashBar.</p>':""}
     </form>
-    ${s.ocrText?`<details class="card"><summary>Исходный текст распознавания (для диагностики)</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;margin:0">${esc(s.ocrText)}</pre></details>`:""}`;
+    ${s.ocrText?`<details class="card"><summary>Исходный текст распознавания (для диагностики)</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;margin:0">${esc(s.ocrText)}</pre></details>`:""}</div></div>`;
 }
-async function openOcr(item,state,mode){
-  const xml=/\.xml$/i.test(item.name);
-  const result=await incomingRequest("/documents/"+item.id+(xml?"/edi":"/recognize"),{method:xml?"GET":"POST",timeout:xml?90000:130000});
+async function openOcr(item,state,mode,original){
   if(S!==state||S.mode!==mode||sheet?.t!=="receivingsources")return "Откройте документ в очереди для проверки.";
-  sheet={t:"ocr",queueId:item.id,name:item.name,mode:result.mode,manualReceipt:item.source==="photos"||result.mode==="visual-ocr",recognitionNote:result.recognitionNote||"",supplierInn:result.supplierInn||"",supplier:result.supplier||"",buyer:result.buyer||"",number:result.number||"",
+  if(incoming.review?.owner===state&&incoming.review.queueId===item.id){
+    sheet=incoming.review;
+    render();
+    return "Продолжите сверку черновика.";
+  }
+  clearIncomingReview();
+  const xml=/\.xml$/i.test(item.name);
+  const draft={t:"ocr-loading",owner:state,queueId:item.id,name:item.name,preview:[]};
+  incoming.review=sheet=draft;
+  const started=Date.now();
+  render();
+  void loadOcrOriginal(draft,original);
+  let result;
+  try{
+    result=await incomingRequest("/documents/"+item.id+(xml?"/edi":"/recognize"),{method:xml?"GET":"POST",timeout:xml?90000:130000});
+  }catch(error){
+    result={mode:"manual",recognitionNote:`Распознавание не завершилось. Можно сверить оригинал и заполнить поля вручную. ${error.message}`};
+  }
+  if(incoming.review!==draft||S!==state||S.mode!==mode)return "Откройте документ в очереди для проверки.";
+  Object.assign(draft,{t:"ocr",mode:result.mode,manualReceipt:result.mode==="manual"||item.source==="photos"||result.mode==="visual-ocr",recognitionNote:result.recognitionNote||"",supplierInn:result.supplierInn||"",supplier:result.supplier||"",buyer:result.buyer||"",number:result.number||"",
     date:result.date||"",deliveryAddress:result.deliveryAddress||"",total:result.total||"",documentWarning:result.documentWarning||"",detectedRows:result.rows?.length||0,rows:result.rows?.length?result.rows:[blankOcrRow()],
-    preview:(result.preview||[]).filter(data=>/^[a-z0-9+/=]+$/i.test(data)),ocrText:result.ocrText||""};
-  const draft=sheet;
+    preview:(result.preview||[]).filter(data=>/^[a-z0-9+/=]+$/i.test(data)),ocrText:result.ocrText||"",elapsedSeconds:(Date.now()-started)/1000});
+  if(sheet!==draft)return "Черновик готов. Откройте его в очереди.";
   if(!draft.manualReceipt&&S.venue.autoReceipt!==false&&draft.detectedRows&&draft.buyer&&draft.rows.every(row=>draft.mode==="edi-xml"||
       (draft.mode==="local-ocr"&&row.needsReview===false&&!row.calculatedGross&&!row.calculatedFields?.length))){
     try{
       const res=persistOcrDraft(draft,true);
+      clearIncomingReview();
       sheet={t:"receivingsources"};render(true);
       return await acknowledgeOcr(draft,res);
     }catch(error){draft.error=error.message;}
@@ -475,6 +554,7 @@ function persistOcrDraft(draft,automaticOnly=false,confirmReceipt=false){
       throw new Error("Проверьте поставщика, номер и дату накладной.");
     if(draft.supplierInn&&!/^(?:\d{10}|\d{12})$/.test(draft.supplierInn.trim()))
       throw new Error("ИНН поставщика должен содержать 10 или 12 цифр.");
+    if(!String(draft.total??"").trim())throw new Error("Введите напечатанный итог из оригинала. Если его пока нельзя сверить, оставьте файл в очереди.");
     const total=cents(readNumber(draft.total));
     let declaredRows=0;
     const sourceRows=draft.rows.map((r,i)=>{
@@ -483,6 +563,7 @@ function persistOcrDraft(draft,automaticOnly=false,confirmReceipt=false){
       const net=readNumber(r.netPrice),vat=readNumber(r.vat),netSum=readNumber(r.netSum);
       const sum=cents(netSum), estimated=cents(net*qty), tax=cents(vat);
       const unitRounding=Math.max(1,Math.ceil(qty*.5));
+      const volumeLiters=present("volumeLiters")?readNumber(r.volumeLiters):null;
       if(!r.pos.trim()||!r.unit.trim()||!Number.isFinite(qty)||qty<=0||
         !Number.isSafeInteger(grossCents)||grossCents<0||
         (present("netPrice")&&(!Number.isFinite(net)||net<0))||
@@ -492,8 +573,11 @@ function persistOcrDraft(draft,automaticOnly=false,confirmReceipt=false){
         (present("netSum")&&present("vat")&&sum+tax!==grossCents))
         throw new Error(`Строка ${i+1}: проверьте товар, количество, цену, НДС и сумму.`);
       declaredRows+=grossCents;
+      if(volumeLiters!==null&&(!Number.isFinite(volumeLiters)||volumeLiters<=0||invoicePack(r)?.volume!==volumeLiters))
+        throw new Error(`Строка ${i+1}: укажите объём одной бутылки или штуки в литрах по оригиналу.`);
       if(r.stockMatch&&invoiceQuantityIn(r,r.stockMatch.unit)===null)throw new Error(`Строка ${i+1}: уточните фасовку для сопоставления со складом или отмените сопоставление.`);
       return {pos:r.pos.trim(),unit:r.unit.trim(),qty:String(qty),price:String(gross/qty),sum:String(gross),...(r.stockMatch?{stockMatch:r.stockMatch}:{}),
+        ...(volumeLiters!==null?{volumeLiters}:{}),
         supplier:draft.supplier.trim(),date:draft.date,number:draft.number.trim(),
         ...(present("netPrice")?{netPrice:net}:{}),...(present("vat")?{vat}:{}),...(present("netSum")?{netSum:sum/100}:{}),sourceLine:i+1};
     });
@@ -521,6 +605,7 @@ function confirmOcr(post=false){
   if(draft?.t!=="ocr"||incoming.busy)return;
   try{
     const res=persistOcrDraft(draft,false,post);
+    if(incoming.review===draft)clearIncomingReview();
     sheet=res.receiptPosted?null:{t:"receivingsources"};
     render(true);
     return runIncoming(async()=>{
@@ -532,7 +617,7 @@ function confirmOcr(post=false){
 }
 function incomingQueue(){
   const items=incoming.queue.map(item=>`<div class="doc"><div><b>${esc(item.name)}</b><p class="muted">${esc(incomingLabels[item.source]||"Интеграция")}</p></div>
-    <form class="row" data-f="importqueue" data-id="${esc(item.id)}">${scanImage.test(item.name)?'<input type="hidden" name="kind" value="invoice">':intakeKind}<button class="btn s" ${incoming.busy?"disabled":""}>${scanImage.test(item.name)?"Распознать":"Открыть"}</button></form>
+    <form class="row" data-f="importqueue" data-id="${esc(item.id)}">${scanImage.test(item.name)||incoming.review?.queueId===item.id?'<input type="hidden" name="kind" value="invoice">':intakeKind}<button class="btn s" ${incoming.busy?"disabled":""}>${incoming.review?.queueId===item.id&&incoming.review.t==="ocr"?"Продолжить сверку":scanImage.test(item.name)?"Распознать":"Открыть"}</button></form>
     <button class="link" data-a="sourcefile" data-id="${esc(item.id)}">${item.source==="photos"?"Скачать собранный PDF":"Скачать оригинал"}</button>
     <button class="link" data-a="skipqueue" data-id="${esc(item.id)}" ${incoming.busy?"disabled":""}>Убрать из очереди</button></div>`).join("")||
     (incoming.connected&&!incoming.nextCursor?`<p class="muted">Очередь пуста.</p>`:"");
@@ -701,9 +786,9 @@ async function directIntake(link){
   if(!size)throw new Error("Файл пуст.");
   return new File(chunks,name,{type:mime});
 }
-async function runIncoming(action){
+async function runIncoming(action,progress="Загрузка…"){
   if(incoming.busy)return;
-  incoming.busy=true;paintIncoming("Загрузка…");
+  incoming.busy=true;paintIncoming(progress);
   try{paintIncoming(await action());}
   catch(e){paintIncoming(e.message||"Не удалось получить документ.");}
   finally{incoming.busy=false;paintIncoming(incoming.notice);}
@@ -726,7 +811,9 @@ function submitIncoming(form){
       return result==="preview"?"Проверьте лист и подтвердите загрузку.":"Документ по ссылке загружен.";
     }
     if(form.dataset.f==="connectintake"){
-      incoming.token=String(data.get("token")||"").trim();
+      const token=String(data.get("token")||"").trim();
+      if(incoming.token!==token)clearIncomingReview();
+      incoming.token=token;
       incoming.connected=false;incoming.queue=[];incoming.nextCursor=null;
       form.reset();
       await refreshIncoming();
@@ -763,10 +850,10 @@ function submitIncoming(form){
     if(form.dataset.f==="importqueue"){
       const item=incoming.queue.find(row=>String(row.id)===form.dataset.id);
       if(!item)throw new Error("Обновите очередь.");
-      if(scanImage.test(item.name)||/\.xml$/i.test(item.name))return openOcr(item,state,mode);
+      if(scanImage.test(item.name)||/\.xml$/i.test(item.name)||kind==="invoice"&&incoming.review?.queueId===item.id)return openOcr(item,state,mode);
       const blob=await incomingRequest("/documents/"+item.id,{blob:true});
       const result=await importIncoming(new File([blob],item.name,{type:blob.type}),kind,mode,state);
-      if(result==="scan")return openOcr(item,state,mode);
+      if(result==="scan")return openOcr(item,state,mode,blob);
       if(result==="docsinboxRegistry"){sheet.queueId=item.id;return "Открылся реестр DocsInBox. Проверьте и сохраните его.";}
       if(result==="preview"){sheet.queueId=item.id;return "Проверьте лист и подтвердите загрузку.";}
       try{
@@ -784,7 +871,9 @@ function submitIncoming(form){
       incoming.driveLink=link;
       try{
         const status=await incomingRequest("/sync?source=drive",{method:"POST"});
-        return "Источник сохранён. "+(status.drive||"Очередь обновлена.");
+        if(status.drive?.includes("настройте сервисный аккаунт"))
+          return "Папка сохранена. Импорт из Google Drive пока недоступен: серверу нужен сервисный аккаунт или ключ API.";
+        return "Папка сохранена. "+(status.drive||"Очередь обновлена.");
       }finally{await refreshIncoming();}
     }
     form.reset();
@@ -792,7 +881,7 @@ function submitIncoming(form){
     if(source==="sheets")return result.accepted?"Лист добавлен в очередь. Выберите тип документа.":"Эта версия листа уже поступала в очередь.";
     if(source==="iiko")return "Доступных организаций: "+result.organizations.length+".";
     return "Источник сохранён. Нажмите «Синхронизировать источники».";
-  });
+  },form.dataset.f==="importqueue"?"Открываем файл…":"Загрузка…");
 }
 function matrixByPosition(){
   const prices=new Map();
@@ -875,7 +964,7 @@ function storeMatrix(rows,date){
 function matrixBlock(){
   const keys=Object.keys(S.data.prices);
   return `<div class="sec"><div class="between"><div class="row"><h2>Матрица цен</h2>${q("matrix")}</div><span class="muted">${keys.length?keys.length+" позиций":""}</span></div>
-   ${keys.length?`<div class="list">${keys.map(k=>`<div class="li"><div><b>${esc(k)}</b><span class="muted">${esc([S.data.prices[k].supplier,S.data.prices[k].unit].filter(Boolean).join(" · ")||"Единица и поставщик не указаны")}</span></div><span class="val n">${exactMoney(S.data.prices[k].price)}</span></div>`).join("")}</div>`:`<div class="card"><p class="muted">Матрица пуста. Загрузите таблицу или добавьте позиции вручную.</p></div>`}
+   ${keys.length?`<div class="list">${keys.map(k=>`<div class="li"><div><b>${esc(k)}</b><span class="muted">${esc([S.data.prices[k].supplier,S.data.prices[k].unit].filter(Boolean).join(" · ")||"Единица и поставщик не указаны")}</span></div><span class="val n">${exactMoney(S.data.prices[k].price)}</span></div>`).join("")}</div>`:`<div class="card"><p class="muted">Матрица пуста. Накладные уже можно принимать. Добавьте цены, если хотите сверять закупки.</p></div>`}
    <div class="row"><input class="in" id="mx-pos" placeholder="Позиция" aria-label="Позиция"><input class="in qty" id="mx-price" placeholder="Цена" inputmode="decimal" aria-label="Цена"></div><div class="row"><input class="in" id="mx-supplier" placeholder="Поставщик" aria-label="Поставщик"><input class="in qty" id="mx-unit" placeholder="Единица" aria-label="Единица"></div>
    <label class="row"><input type="checkbox" id="mx-tax-gross"> Цена с НДС</label>
    <button class="btn s" data-a="mxadd" style="align-self:flex-start">Сохранить цену</button></div>`;

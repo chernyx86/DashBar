@@ -540,6 +540,7 @@ function applyReceiving(doc,parsed,file){
       throw new Error(`${label}: проверьте количество и сумму. Сумма должна равняться количеству × цене.`);
     }
     const line={pos:r.pos,unit:r.unit,qty,price:(sum/100)/qty,sum:sum/100,...(!hasSum?{calculatedSum:true}:{}),
+      ...(r.volumeLiters!==undefined?{volumeLiters:r.volumeLiters}:{}),
       ...(parsed.taxBasis?{vat:r.vat,netPrice:r.netPrice,netSum:r.netSum}:{})};
     if(r.stockMatch){
       const match=invoiceCatalog().find(item=>item.name===r.stockMatch.name&&item.unit===r.stockMatch.unit);

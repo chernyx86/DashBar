@@ -762,6 +762,12 @@ await folderServer.run("submitIncoming(form)");
 assert.deepEqual(folderRequests,[["/api/intake/drive","PUT",{link:mixedFolder,since:null,recursive:false,bar_only:true}],
   ["/api/intake/sync?source=drive","POST",null],["/api/intake","GET",null]]);
 assert.match(folderServer.run("incoming.notice"),/Добавлено: 1/);
+folderServer.context.fetch=async url=>{
+  if(url.endsWith("?source=drive"))return Response.json({drive:"Google Drive: настройте сервисный аккаунт или ключ API для общей папки."});
+  return Response.json({documents:[],next_cursor:null});
+};
+await folderServer.run("submitIncoming(form)");
+assert.match(folderServer.run("incoming.notice"),/Папка сохранена\. Импорт из Google Drive пока недоступен/);
 console.log("PASS: Drive folder link detection, offline instructions, server routing and first sync");
 const packTest=test({mode:"own",step:"app",tab:"receiving",venue:{stockName:"Бар",name:"Тест",points:2,address:"Москва, ул. Тестовая, 1"},sec:{stock:{docs:{rest:{res:{snapshot:{date:"2026-10-01",warehouse:"Бар"}}}}}},data:{stock:{"Вода 0,75 л":{qty:2,unit:"л",countDate:"2026-10-01"}},invoices:[
   {id:"pack1",date:"2026-10-02",supplier:"Тест",number:"P1",deliveryAddress:"Москва, ул. Другая, 2",rows:[{pos:"Вода бутылка 0,75*6",qty:30,unit:"бут",price:136,sum:4080}]}
@@ -900,6 +906,23 @@ assert.equal(receiveAndPost.run("S.data.invoices.length"),1);
 receiveAndPost.run('persistOcrDraft({...receiptDraft,number:"REGISTER",queueId:342})');
 assert.equal(receiveAndPost.run("S.data.invoices.length"),2);
 assert.equal(receiveAndPost.run('effectiveStock()["Сироп тест 0,5 л"].qty'),3);
+const volumeDraft={t:"ocr",mode:"local-ocr",manualReceipt:true,name:"sample.png",queueId:343,
+  supplier:"Поставщик",number:"VOLUME",date:"2026-10-03",total:"120",preview:[],detectedRows:1,
+  rows:[{pos:"Вино тестовое 0.75 п",unit:"шт",qty:"2",gross:"120"}]};
+receiveAndPost.context.volumeDraft=volumeDraft;
+assert.throws(()=>receiveAndPost.run("persistOcrDraft(volumeDraft,false,true)"),/пересчитать количество в л/);
+assert.throws(()=>receiveAndPost.run('persistOcrDraft({...volumeDraft,total:""},false,true)'),/напечатанный итог/);
+assert.throws(()=>receiveAndPost.run('persistOcrDraft({...volumeDraft,total:"121"},false,true)'),/Итог документа должен совпадать/);
+volumeDraft.rows[0].volumeLiters="0,75";
+receiveAndPost.run("persistOcrDraft(volumeDraft)");
+const volumeInvoice=receiveAndPost.state().data.invoices.at(-1);
+assert.equal(volumeInvoice.rows[0].volumeLiters,0.75);
+assert.equal(volumeInvoice.rows[0].pos,"Вино тестовое 0.75 п");
+receiveAndPost.run("postReceipt(S.data.invoices.at(-1).id)");
+assert.equal(receiveAndPost.run('effectiveStock()["Вино тестовое 0.75 п"].qty'),1.5);
+assert.equal(receiveAndPost.run("S.data.receipts.length"),2);
+receiveAndPost.run("postReceipt(S.data.invoices.at(-1).id)");
+assert.equal(receiveAndPost.run("S.data.receipts.length"),2);
 console.log("PASS: confirmed scan posts converted quantities once, rollback, register-only and per-invoice price deviations");
 
 const renamedStock=test({mode:"own",step:"app",tab:"stock",venue:{name:"Тест",stockName:"Старое название"},sec:{stock:{docs:{rest:{res:{snapshot:{date:"2026-10-01",warehouse:"Старое название"}}}}}},data:{stock:{Тоник:{qty:10,unit:"шт"}},receipts:[{date:"2026-10-04",warehouse:"Старое название",rows:[{pos:"Тоник",qty:2,unit:"шт"}]}]}});

@@ -25,6 +25,7 @@ MAX_ROWS = 100
 BUNDLED_TESSDATA = Path(__file__).with_name("ocr-models")
 OCR_LANGUAGES = ("rus", "eng")
 OCR_TOTAL_LABEL = str.maketrans("bceorp", "всеогр")
+PAYMENT_TOTAL_LABEL = re.compile(r"(?:[вb]?[сc]его|итого)\s*(?:к\s*)?[оo]плат", re.I)
 MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
 
 
@@ -1529,7 +1530,6 @@ def recover_document_total(rows, footer, scratch, deadline, options):
     image, words = footer
     lines = [(y, " ".join(value for _, value in sorted(line)))
              for y, line in bucket_lines(words)]
-    label = re.compile(r"(?:[вb]?[сc]его|итого)\s*(?:к\s*)?[оo]плат", re.I)
     signature = re.compile(r"руководител|документ\s+составлен|главн\S*\s+бух", re.I)
     try:
         # A missing gross may enter the comparison only when both tax
@@ -1547,7 +1547,7 @@ def recover_document_total(rows, footer, scratch, deadline, options):
     end = signatures[0]
     start = end - image.height * .055
     for y, line in lines:
-        if start <= y < end and (label.search(line) or re.match(r"^\s*=", line)):
+        if start <= y < end and (PAYMENT_TOTAL_LABEL.search(line) or re.match(r"^\s*=", line)):
             if expected in footer_amounts(line):
                 return format(expected, ".2f")
     if deadline - monotonic() < 7:
@@ -1789,7 +1789,7 @@ def recognize(name, data, *, budget_seconds=120):
             if len(all_rows)+len(rows)>MAX_ROWS:
                 raise RecognitionError("В документе слишком много строк для одного предпросмотра.")
             all_rows.extend(rows)
-            if rows:
+            if rows or (all_rows and PAYMENT_TOTAL_LABEL.search(combined)):
                 footer = image.copy(), words
             if page_total:
                 total = page_total

@@ -198,6 +198,14 @@ td:not(:first-child){font-variant-numeric:tabular-nums}
 .list,.card,.sec,.row>*{min-width:0}
 .list b,.list .muted,.res,.doc h3{overflow-wrap:anywhere}
 fieldset.card{min-inline-size:0}
+.receipt-workspace{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;align-items:start}
+.receipt-original,.receipt-fields{min-width:0}
+.receipt-original h3{margin:0}
+.receipt-pages{max-height:52vh;overflow:auto;overscroll-behavior:contain;background:var(--line)}
+.receipt-pages img{display:block;max-width:none;height:auto}
+.receipt-pages img+img{margin-top:8px}
+.receipt-zoom output{flex:0 0 56px;text-align:center;font-variant-numeric:tabular-nums}
+#ocr-form-error:empty{display:none}
 .doc .between{flex-wrap:wrap}
 .doc details[open]>summary{margin-bottom:6px}
 details>summary{cursor:pointer}
@@ -240,4 +248,10 @@ details>summary{cursor:pointer}
   .finding-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .sheet{max-width:690px;margin:auto;border:1px solid var(--line);border-radius:18px;max-height:calc(100% - 40px);padding:22px}
   .hero{padding-inline:54px}
+}
+@media(min-width:1000px){
+  .sheet.receipt-review{max-width:min(1200px,calc(100% - 40px))}
+  .receipt-workspace{grid-template-columns:minmax(0,1fr) minmax(0,1.15fr)}
+  .receipt-original{position:sticky;top:0}
+  .receipt-pages{max-height:62vh}
 }

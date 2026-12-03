@@ -87,13 +87,39 @@ async function run() {
         const original = page.waitForEvent("download");
         await button(page,"Скачать оригинал").click();
         assert.deepEqual(await fs.readFile(await (await original).path()), image);
-        await button(page,"Распознать").click();
+        let resumeOcr, ocrRequests = 0;
+        const ocrGate = new Promise(resolve => { resumeOcr = resolve; });
+        await page.route("**/api/intake/documents/*/recognize", async route => {
+          ocrRequests++;
+          await ocrGate;
+          await route.continue();
+        });
+        try {
+          await button(page,"Распознать").click();
+          await expectText(page,"Распознаём накладную…");
+          const preview = page.getByRole("img",{name:"Страница 1 накладной"});
+          await preview.waitFor();
+          await button(page,"Увеличить масштаб").click();
+          assert.match(await preview.getAttribute("style"),/125%/);
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        } finally {
+          resumeOcr();
+        }
         await page.getByRole("heading",{name:"Проверить накладную"}).waitFor();
         await expectText(page,"Строк распознано: 2");
-        assert.equal(await page.getByText("Изображение документа",{exact:true}).locator("xpath=..").getAttribute("open"),null);
         const buyer = page.getByLabel("Покупатель",{exact:true});
         assert.equal(await buyer.inputValue(), "ООО Южный Бар");
         await buyer.fill("ООО Южный Бар · проверено");
+        const total = page.getByLabel("Итог по документу с НДС",{exact:true});
+        await total.fill("");
+        await expectText(page,/Сумма строк: 648(?:,00)? ₽\. Введите напечатанный итог из оригинала\./);
+        await button(page,"Сохранить в реестр").click();
+        await expectText(page,"Введите напечатанный итог из оригинала. Если его пока нельзя сверить, оставьте файл в очереди.");
+        await button(page,"К очереди").click();
+        await button(page,"Продолжить сверку").click();
+        assert.equal(await buyer.inputValue(),"ООО Южный Бар · проверено");
+        assert.equal(ocrRequests,1);
+        await total.fill("648");
         await button(page,"Сохранить в реестр").click();
         await expectText(page,"Накладная сохранена в реестре.");
         await button(page,"Закрыть").click();
@@ -135,6 +161,20 @@ async function run() {
         await page.reload();
         assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("barmanager-proto-v2")).venue.address || ""),originalAddress);
         assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("barmanager-proto-v2")).data.counts[0].rows[0].fact),0);
+        if (width === 390) {
+          await page.getByRole("navigation").getByRole("button",{name:"Приёмка",exact:true}).click();
+          await button(page,"Источники накладных").click();
+          await page.getByLabel("Ключ оператора сервера").fill(live.operator);
+          await button(page,"Подключить очередь").click();
+          const damaged = Buffer.from("synthetic broken image");
+          assert.ok((await request.post(live.url + "/api/intake/incoming?filename=damaged.png",
+            {headers:{Authorization:"Bearer " + live.push}, data:damaged})).ok());
+          await button(page,"Обновить документы").click();
+          await button(page,"Распознать").click();
+          await expectText(page,/Распознавание не завершилось/);
+          await button(page,"К очереди").click();
+          await button(page,"Продолжить сверку").waitFor();
+        }
         assert.deepEqual(errors,[]);
         console.log(`PASS Chromium ${width}×${height}: вкладки, оригинал, OCR, покупатель, дата, JSON`);
       } finally {

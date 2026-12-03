@@ -20,7 +20,8 @@ function sheetHtml(){
   if(s.t==="docsinboxPreview")b=renderDocsInboxPreflight(s)+close;
   if(s.t==="docsinboxRegistry")b=renderDocsInboxRegistry(s)+close;
   if(s.t==="workbook")b=previewUpload(s)+close;
-  if(s.t==="ocr")b=renderOcr(s)+'<button class="btn" data-a="ocrback">К очереди</button>';
+  const receiptReview=["ocr","ocr-loading"].includes(s.t);
+  if(receiptReview)b=renderOcr(s)+'<button class="btn" data-a="ocrback">К очереди</button>';
   if(s.t==="mapinvoice")b=renderInvoiceMapping(s)+close;
   if(s.t==="receivingsources")b=receivingSources()+close;
   if(s.t==="help"){const h=HELP[s.k]||["Пояснение","Описание появится позже."]; b=`<h2>${h[0]}</h2><p>${h[1]}</p>${close}`;}
@@ -109,12 +110,13 @@ function sheetHtml(){
      <div class="btns"><button class="btn" data-a="home">На экран выбора бара</button><button class="btn" data-a="reset">Сбросить прототип</button></div>${close}`;
   }
   if(s.t==="note") b=`<h2>${esc(s.h)}</h2><p>${esc(s.p)}</p>${close}`;
-  return `<div class="shade" data-a="shade"><div class="sheet" role="dialog" aria-modal="true">${b}</div></div>`;
+  return `<div class="shade" data-a="shade"><div class="sheet${receiptReview?" receipt-review":""}" role="dialog" aria-modal="true">${b}</div></div>`;
 }
 /* ================= Отрисовка ================= */
 const app=document.getElementById("app");
 const cloudProfile={key:"",revision:0,busy:false};
 function render(keep, persist=true){
+  if(incoming.review&&incoming.review.owner!==S)clearIncomingReview();
   const m=document.getElementById("main"), y=keep&&m?m.scrollTop:0;
   const sh=app.querySelector(".sheet"), sy=keep&&sh?sh.scrollTop:0;
   applyTheme();
@@ -193,6 +195,16 @@ const A={
  postreceipt:d=>postReceipt(d.id),
  mapinvoice:d=>{sheet={t:"mapinvoice",id:d.id};render(true);},
  ocrback:()=>{sheet={t:"receivingsources"};render(true);},
+ ocrzoom:d=>changeOcrZoom(Number(d.delta)),
+ ocrretry:()=>{
+   if(sheet?.t!=="ocr"||sheet.mode!=="manual"||incoming.busy)return;
+   const item=incoming.queue.find(row=>row.id===sheet.queueId);
+   if(!item)return toast("Обновите очередь.");
+   if(!confirm("Начать распознавание заново? Введённые поля этого черновика будут сброшены."))return;
+   clearIncomingReview();
+   sheet={t:"receivingsources"};
+   return runIncoming(()=>openOcr(item,S,S.mode));
+ },
  ocradd:()=>{if(sheet?.t==="ocr"&&sheet.rows.length<100){sheet.rows.push(blankOcrRow());render(true);}},
  ocrdel:d=>{if(sheet?.t==="ocr"&&sheet.rows.length>1){sheet.rows.splice(Number(d.i),1);render(true);}},
  ocrcatalog:d=>selectOcrCatalog(Number(d.i),Number(d.j)),
@@ -227,6 +239,7 @@ const A={
    if(!item)throw new Error("Этот документ уже снят с очереди.");
    await incomingRequest("/documents/"+item.id+"/reviewed",{method:"POST"});
    incoming.queue=incoming.queue.filter(row=>row.id!==item.id);
+   if(incoming.review?.queueId===item.id)clearIncomingReview();
    return "Документ снят с очереди.";
  }),
  mxadd:()=>{
@@ -395,6 +408,13 @@ app.addEventListener("input",ev=>{
     if(target&&(t.dataset.ocrIndex!==undefined||t.dataset.ocrKey==="total")){
       const overview=document.getElementById("ocr-overview")?.parentElement;
       if(overview)overview.outerHTML=ocrOverview(sheet);
+      const reconciliation=document.getElementById("ocr-total-summary");
+      if(reconciliation)reconciliation.textContent=ocrTotalSummary(sheet);
+      if(sheet.error){
+        sheet.error="";
+        const error=document.getElementById("ocr-form-error");
+        if(error)error.textContent="";
+      }
     }
     if(target&&t.dataset.ocrIndex!==undefined){const summary=document.getElementById("ocr-summary-"+t.dataset.ocrIndex);if(summary)summary.textContent=ocrRowSummary(target);}
     if(target&&t.dataset.ocrKey==="pos"&&t.dataset.ocrIndex!==undefined){
