@@ -173,7 +173,8 @@ async def run():
                   "BM_OPERATOR_TOKEN": Fernet.generate_key().decode(),
                   "BM_PUSH_TOKEN": Fernet.generate_key().decode(), "BM_POSTGRES_DSN": postgres or ""}
         config = {name: value for name, value in config.items()
-                  if not name.startswith(("BM_AI_", "BM_INVOICE_", "BM_DRIVE_", "BM_TELEGRAM_"))}
+                  if not name.startswith(("BM_AI_", "BM_INVOICE_", "BM_DRIVE_", "BM_TELEGRAM_"))
+                  and "proxy" not in name.lower()}
         with patch.dict(os.environ, config, clear=True), socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()

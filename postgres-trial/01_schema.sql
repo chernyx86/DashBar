@@ -3,12 +3,42 @@ BEGIN;
 CREATE SCHEMA barmanager;
 SET LOCAL search_path = barmanager, pg_catalog;
 
+-- User IDs are opaque. Login identifiers (phone/Telegram subject) are kept
+-- outside operational tables and stored as keyed hashes by the auth service.
+CREATE TABLE app_users (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    disabled_at timestamptz
+);
+
+CREATE TABLE auth_identities (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES app_users(id),
+    provider text NOT NULL CHECK (provider IN ('sms', 'telegram')),
+    subject_hash bytea NOT NULL CHECK (octet_length(subject_hash) = 32),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (provider, subject_hash)
+);
+
 CREATE TABLE venues (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    responsible_user_id uuid NOT NULL,
+    responsible_user_id uuid NOT NULL REFERENCES app_users(id),
     name text NOT NULL CHECK (btrim(name) <> ''),
     low_stock_days integer NOT NULL DEFAULT 3 CHECK (low_stock_days > 0)
 );
+
+CREATE TABLE venue_memberships (
+    venue_id uuid NOT NULL REFERENCES venues(id),
+    user_id uuid NOT NULL REFERENCES app_users(id),
+    role text NOT NULL CHECK (role IN ('owner', 'manager', 'bar_manager', 'bartender', 'accountant')),
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('invited', 'active', 'suspended')),
+    invited_by uuid REFERENCES app_users(id),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (venue_id, user_id),
+    CHECK (status <> 'active' OR invited_by IS NOT NULL OR role = 'owner')
+);
+CREATE UNIQUE INDEX one_active_owner_per_venue
+    ON venue_memberships (venue_id) WHERE role = 'owner' AND status = 'active';
 
 CREATE TABLE locations (
     venue_id uuid NOT NULL REFERENCES venues(id),
@@ -111,7 +141,7 @@ CREATE TABLE audit_events (
     venue_id uuid NOT NULL,
     location_id uuid NOT NULL,
     import_id uuid NOT NULL,
-    actor_id uuid NOT NULL,
+    actor_id uuid NOT NULL REFERENCES app_users(id),
     action text NOT NULL CHECK (action = 'legacy_backup_staged'),
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (venue_id, location_id, import_id, action),
@@ -129,8 +159,29 @@ $$;
 
 ALTER TABLE venues ENABLE ROW LEVEL SECURITY;
 ALTER TABLE venues FORCE ROW LEVEL SECURITY;
-CREATE POLICY responsible_venue ON venues FOR SELECT
-    USING (responsible_user_id = barmanager.session_user_id());
+CREATE POLICY member_venue ON venues FOR SELECT
+    USING (
+        responsible_user_id = barmanager.session_user_id()
+        OR id IN (
+            SELECT venue_id FROM barmanager.venue_memberships
+            WHERE user_id = barmanager.session_user_id() AND status = 'active'
+        )
+    );
+
+ALTER TABLE venue_memberships ENABLE ROW LEVEL SECURITY;
+ALTER TABLE venue_memberships FORCE ROW LEVEL SECURITY;
+CREATE POLICY own_membership ON venue_memberships FOR SELECT
+    USING (user_id = barmanager.session_user_id());
+
+ALTER TABLE app_users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_users FORCE ROW LEVEL SECURITY;
+CREATE POLICY own_user ON app_users FOR SELECT
+    USING (id = barmanager.session_user_id());
+
+ALTER TABLE auth_identities ENABLE ROW LEVEL SECURITY;
+ALTER TABLE auth_identities FORCE ROW LEVEL SECURITY;
+CREATE POLICY own_identity ON auth_identities FOR SELECT
+    USING (user_id = barmanager.session_user_id());
 
 DO $$
 DECLARE

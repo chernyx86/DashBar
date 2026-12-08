@@ -9,9 +9,24 @@ GRANT SELECT ON ALL TABLES IN SCHEMA barmanager TO barmanager_trial_check;
 GRANT INSERT ON legacy_imports, legacy_records, audit_events TO barmanager_trial_check;
 GRANT EXECUTE ON FUNCTION stage_v2_backup(uuid, uuid, jsonb) TO barmanager_trial_check;
 
+INSERT INTO app_users (id) VALUES
+    ('20000000-0000-0000-0000-000000000001'),
+    ('20000000-0000-0000-0000-000000000002'),
+    ('20000000-0000-0000-0000-000000000003'),
+    ('20000000-0000-0000-0000-000000000004');
+INSERT INTO auth_identities (user_id, provider, subject_hash) VALUES
+    ('20000000-0000-0000-0000-000000000001', 'telegram', decode(repeat('01', 32), 'hex')),
+    ('20000000-0000-0000-0000-000000000002', 'sms', decode(repeat('02', 32), 'hex')),
+    ('20000000-0000-0000-0000-000000000003', 'telegram', decode(repeat('03', 32), 'hex')),
+    ('20000000-0000-0000-0000-000000000004', 'sms', decode(repeat('04', 32), 'hex'));
 INSERT INTO venues (id, responsible_user_id, name) VALUES
     ('10000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-000000000001', 'Бар А'),
     ('10000000-0000-0000-0000-000000000002', '20000000-0000-0000-0000-000000000002', 'Бар Б');
+INSERT INTO venue_memberships (venue_id, user_id, role, status, invited_by) VALUES
+    ('10000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-000000000001', 'owner', 'active', NULL),
+    ('10000000-0000-0000-0000-000000000002', '20000000-0000-0000-0000-000000000002', 'owner', 'active', NULL),
+    ('10000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-000000000003', 'bar_manager', 'active', '20000000-0000-0000-0000-000000000001'),
+    ('10000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-000000000004', 'bartender', 'suspended', '20000000-0000-0000-0000-000000000001');
 INSERT INTO locations (venue_id, id, name)
 SELECT id, '30000000-0000-0000-0000-000000000001', 'Основная точка' FROM venues;
 INSERT INTO items (venue_id, id, name, base_unit)
@@ -73,6 +88,9 @@ DECLARE
     batch_id uuid;
 BEGIN
     IF (SELECT count(*) FROM venues) <> 1
+       OR (SELECT count(*) FROM app_users) <> 1
+       OR (SELECT count(*) FROM auth_identities) <> 1
+       OR (SELECT count(*) FROM venue_memberships) <> 1
        OR EXISTS (SELECT 1 FROM documents WHERE venue_id = venue_b) THEN
         RAISE EXCEPTION 'Venue isolation failed';
     END IF;
@@ -118,6 +136,32 @@ BEGIN
         IF SQLERRM <> 'Invalid backup section: stock' THEN RAISE; END IF;
     END;
 END $$;
+
+SELECT set_config('barmanager.user_id', '20000000-0000-0000-0000-000000000003', true);
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM venues) <> 1
+       OR (SELECT id FROM venues) IS DISTINCT FROM '10000000-0000-0000-0000-000000000001'::uuid
+       OR (SELECT count(*) FROM venue_memberships) <> 1
+       OR (SELECT role FROM venue_memberships) IS DISTINCT FROM 'bar_manager'
+       OR (SELECT count(*) FROM app_users) <> 1
+       OR EXISTS (SELECT 1 FROM documents WHERE venue_id = '10000000-0000-0000-0000-000000000002') THEN
+        RAISE EXCEPTION 'Active staff membership did not isolate venue data';
+    END IF;
+END $$;
+
+SELECT set_config('barmanager.user_id', '20000000-0000-0000-0000-000000000001', true);
+SELECT set_config('barmanager.user_id', '20000000-0000-0000-0000-000000000004', true);
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM venues)
+       OR EXISTS (SELECT 1 FROM documents)
+       OR (SELECT status FROM venue_memberships) IS DISTINCT FROM 'suspended' THEN
+        RAISE EXCEPTION 'Suspended membership retained access to venue data';
+    END IF;
+END $$;
+
+SELECT set_config('barmanager.user_id', '20000000-0000-0000-0000-000000000001', true);
 
 SELECT set_config('barmanager.user_id', '20000000-0000-0000-0000-000000000002', true);
 DO $$
